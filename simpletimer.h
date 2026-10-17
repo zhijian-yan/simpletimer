@@ -3,7 +3,7 @@
 
 /**
  * @file
- * @brief Public interface of simpletimer.
+ * @brief Public interface of SimpleTimer.
  *
  * Declares the timer object, the timer group that schedules it, and the queues
  * a group is configured with. The platform hooks live in simpletimer_port.h.
@@ -128,11 +128,14 @@ typedef struct {
 } stim_message_t;
 
 /**
- * @brief Single-producer single-consumer ring buffer.
+ * @brief Ring buffer with a single consumer.
  *
- * The storage comes from the application through stim_group_config_t and is
- * referenced rather than copied, so it must stay valid for the lifetime of the
- * group.
+ * Storage comes from stim_group_config_t by reference and must stay valid for
+ * the group's lifetime.
+ *
+ * The command queue may have several producers, serialized by the lock; the
+ * expired-event queue is written by stim_poll() only. Both queues have one
+ * consumer.
  */
 typedef struct {
     /** Message storage; points to the buffer passed in the configuration. */
