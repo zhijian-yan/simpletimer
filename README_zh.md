@@ -1,19 +1,15 @@
-<h1 align="center">simpletimer</h1>
+<h1 align="center">SimpleTimer</h1>
 
-<p align="center">
-<a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
-</p>
+<p align="center"><a href="README.md">English</a> | <a href="README_zh.md">简体中文</a></p>
 
-<p align="center">
-轻量级嵌入式软件定时器库
-</p>
+<p align="center"><em>轻量级嵌入式软件定时器</em></p>
 
 <p align="center">
 <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square"></a>
 <img alt="Language" src="https://img.shields.io/badge/language-C99-blue.svg?style=flat-square">
 <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-none-brightgreen.svg?style=flat-square">
 <img alt="Dynamic memory" src="https://img.shields.io/badge/dynamic_memory-none-brightgreen.svg?style=flat-square">
-<img alt="Platform" src="https://img.shields.io/badge/platform-bare--metal_%7C_RTOS_%7C_Linux-lightgrey.svg?style=flat-square">
+<img alt="Platform" src="https://img.shields.io/badge/platform-bare--metal_%7C_RTOS-lightgrey.svg?style=flat-square">
 </p>
 
 ## 特性
@@ -33,24 +29,24 @@
 
 ## 移植
 
-移植时直接在 `simpletimer_port.h` 中实现下列四个平台钩子即可；该文件属于应用，升级库时保留自己的版本
+移植 SimpleTimer 时，在 `simpletimer_port.h` 中实现下列四个钩子即可；该文件属于应用，升级库时保留自己的版本
 
 ### 平台钩子
 
 | 钩子 | 作用 |
 | ---- | ---- |
-| `int stim_lock(void)` | 进入临界区，保护共享状态（时基、队列索引、定时器到期计数），返回进入前的状态 |
-| `void stim_unlock(int state)` | 退出临界区，并恢复 `stim_lock()` 返回的状态 |
-| `STIM_ACQUIRE()` | 读取队列索引之后、读取该索引所发布的表项之前执行的顺序屏障 |
-| `STIM_RELEASE()` | 写入发布表项的队列索引之前执行的顺序屏障 |
+| `int stim_lock(void)` | 进入临界区，保护共享状态（时基、到期计数、队列生产者侧），返回进入前的状态 |
+| `void stim_unlock(int state)` | 退出临界区，恢复 `stim_lock()` 返回的状态 |
+| `STIM_ACQUIRE()` | 读取队列索引后、访问该索引发布的表项前的顺序屏障 |
+| `STIM_RELEASE()` | 写入发布表项的队列索引前的顺序屏障 |
 
 ### 默认实现
 
-库内提供的钩子默认实现全部为空操作。在 32 位单核平台上，或每个分组只由一个执行上下文使用时，可以直接使用默认实现，无需编写任何移植代码：时基、队列索引与到期计数都是自然对齐的 32 位及以下宽度，单上下文访问不会被撕裂，也不需要任何顺序屏障。
+库内钩子默认全为空操作，适用于 32 位单核，或每组只有一个执行上下文的情况：时基、队列索引与到期计数都自然对齐且不超过 32 位，单上下文访问不会被撕裂，也不需要顺序屏障。
 
 ### 示例：裸机
 
-时基通常由 SysTick 或定时器中断递增，而主循环在轮询，因此锁需要保存并恢复中断屏蔽状态。单核无需顺序屏障，`STIM_ACQUIRE()` / `STIM_RELEASE()` 保持库内默认实现即可。
+时基通常由 SysTick 或定时器中断递增，主循环负责轮询，因此锁需要保存并恢复中断屏蔽状态；单核无需顺序屏障。
 
 ```c
 /* simpletimer_port.h */
@@ -69,7 +65,7 @@ static inline void stim_unlock(int stim_lock_state) {
 
 ### 示例：RTOS
 
-应使用 RTOS 的临界区：仅关中断无法覆盖临界区内的任务切换。`taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()` 支持嵌套，因此无需保存状态；RT-Thread 可用 `rt_enter_critical()` / `rt_exit_critical()`。这里不适合用互斥锁，因为 `stim_start_timer()` 与 `stim_stop_timer()` 也会取锁，而它们可能在中断中被调用。
+钩子既在任务中执行，也在中断中执行：`stim_timebase_inc()` 通常在 SysTick 中执行，`stim_poll()` / `stim_dispatch()` 在任务中执行，`stim_start_timer()` / `stim_stop_timer()` 两者皆可。用 `xPortIsInsideInterrupt()`（Cortex-M 端口提供）选择对应的 FreeRTOS 临界区：
 
 ```c
 /* simpletimer_port.h */
@@ -77,25 +73,37 @@ static inline void stim_unlock(int stim_lock_state) {
 #include "task.h"
 
 static inline int stim_lock(void) {
+    if (xPortIsInsideInterrupt()) {
+        return (int)taskENTER_CRITICAL_FROM_ISR();
+    }
     taskENTER_CRITICAL();
     return 0;
 }
 
 static inline void stim_unlock(int stim_lock_state) {
-    (void)stim_lock_state;
-    taskEXIT_CRITICAL();
+    if (xPortIsInsideInterrupt()) {
+        taskEXIT_CRITICAL_FROM_ISR((UBaseType_t)stim_lock_state);
+    } else {
+        taskEXIT_CRITICAL();
+    }
 }
 ```
 
+`taskENTER_CRITICAL_FROM_ISR()` 要求中断优先级数值不小于 `configMAX_SYSCALL_INTERRUPT_PRIORITY`，SysTick 通常满足。若时基也由任务递增且所有钩子都在任务中执行，可改用 `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()`。互斥锁不能在中断中使用。
+
+定时器应在 `vTaskStartScheduler()` 之后启动；提前启动时，Cortex-M 上的任务级临界区会让中断一直保持屏蔽，直到调度器启动。
+
+单核无需顺序屏障，保持库内默认的 `STIM_ACQUIRE()` / `STIM_RELEASE()` 即可。
+
 ### 示例：多核
 
-需要所有核共享的锁，以及真正的顺序屏障：`volatile` 本身不保证顺序，否则一个核可能先看到队列索引、后看到该索引发布的表项。取自旋锁前必须先屏蔽本地中断，否则中断一旦抢占持锁上下文就会死锁。
+锁必须由所有核共享，队列需要真正的顺序屏障：`volatile` 不保证顺序，一个核可能先看到索引、后看到表项。取自旋锁前先屏蔽本地中断，否则中断抢占持锁者会死锁。
 
 ```c
 /* simpletimer_port.h */
 #include "cmsis_compiler.h"
 
-/* stim_spinlock 与 spin_lock() / spin_unlock() 均由 SoC 提供 */
+/* stim_spinlock 由 SoC 支持代码只定义一次；spin_lock() / spin_unlock() 由 SoC 提供 */
 static inline int stim_lock(void) {
     int state = __get_PRIMASK();
     __disable_irq();
@@ -112,36 +120,14 @@ static inline void stim_unlock(int stim_lock_state) {
 #define STIM_RELEASE() __DMB()
 ```
 
-### 示例：宿主平台（Linux）
+`simpletimer_port.h` 每个编译单元展开一次，因此 `stim_spinlock` 必须在全程序只定义一次（SoC 代码或某个 `.c` 文件），头文件里只做 `extern` 声明；每个编译单元一把锁不会互斥。
 
-做宿主工具、单元测试、仿真或用户态 Linux 驱动时，只要同一个分组只由一个线程使用，直接沿用默认实现即可。多个线程共享一个分组时改用互斥锁；若宿主平台是弱内存模型，还需要真正的屏障。
-
-```c
-/* simpletimer_port.h */
-#include <pthread.h>
-
-static pthread_mutex_t stim_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static inline int stim_lock(void) {
-    pthread_mutex_lock(&stim_mutex);
-    return 0;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    (void)stim_lock_state;
-    pthread_mutex_unlock(&stim_mutex);
-}
-
-#define STIM_ACQUIRE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
-#define STIM_RELEASE() __atomic_thread_fence(__ATOMIC_RELEASE)
-```
-
-`simpletimer_port.h` 会被每个包含库头的编译单元各展开一份，因此上面的互斥锁也是每个编译单元一份：若多个模块都会调用本库，请把互斥锁放到其中一个 `.c` 文件中定义，这里改为 `extern`。
+钩子不会嵌套，非递归自旋锁即可；自旋锁本身需具备 acquire/release 语义，临界区要短。`STIM_ACQUIRE()` / `STIM_RELEASE()` 只保证队列交接的顺序，不能替代锁。缓存不一致时屏障不够：共享数据要放在非缓存内存，或显式维护缓存。
 
 ### 注意事项
 
-* 钩子实现需保持无状态，嵌套的加解锁需正确恢复最外层状态：`static inline` 定义对每个编译单元都是私有的，函数内的静态变量会变成每个编译单元一份，而不是整个程序一份
-* 所有生产者（`stim_timebase_inc()`、`stim_start_timer()`、`stim_stop_timer()`、`stim_set_event_count()`、`stim_get_event_count()`）以及 `stim_poll()` 都会加锁，后者保护其访问的时基、到期计数与队列索引
+* 钩子实现需保持无状态：`static inline` 定义对每个编译单元私有，函数内静态变量会变成每个编译单元一份，而不是整个程序一份；若实现允许嵌套，解锁需恢复最外层状态
+* `stim_timebase_inc()`、`stim_start_timer()`、`stim_stop_timer()`、`stim_set_event_count()`、`stim_get_event_count()` 与 `stim_poll()` 都会取锁，锁同时串行化命令队列的多个生产者；每个队列的单消费者侧不加锁更新读索引，依赖 `STIM_ACQUIRE()` / `STIM_RELEASE()` 屏障
 
 ## 使用方法
 

@@ -1,19 +1,15 @@
-<h1 align="center">simpletimer</h1>
+<h1 align="center">SimpleTimer</h1>
 
-<p align="center">
-<a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
-</p>
+<p align="center"><a href="README.md">English</a> | <a href="README_zh.md">简体中文</a></p>
 
-<p align="center">
-Lightweight Embedded Software Timer Library
-</p>
+<p align="center"><em>Lightweight software timers for embedded systems</em></p>
 
 <p align="center">
 <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue.svg?style=flat-square"></a>
 <img alt="Language" src="https://img.shields.io/badge/language-C99-blue.svg?style=flat-square">
 <img alt="Dependencies" src="https://img.shields.io/badge/dependencies-none-brightgreen.svg?style=flat-square">
 <img alt="Dynamic memory" src="https://img.shields.io/badge/dynamic_memory-none-brightgreen.svg?style=flat-square">
-<img alt="Platform" src="https://img.shields.io/badge/platform-bare--metal_%7C_RTOS_%7C_Linux-lightgrey.svg?style=flat-square">
+<img alt="Platform" src="https://img.shields.io/badge/platform-bare--metal_%7C_RTOS-lightgrey.svg?style=flat-square">
 </p>
 
 ## Features
@@ -33,24 +29,24 @@ Lightweight Embedded Software Timer Library
 
 ## Porting
 
-Porting simpletimer means implementing the four platform hooks directly in `simpletimer_port.h`; that file belongs to the application, so keep your own version when the library is updated.
+Porting SimpleTimer means implementing the four hooks in `simpletimer_port.h`; that file belongs to the application, so keep your own version across updates.
 
 ### Hooks
 
 | Hook | Role |
 | ---- | ---- |
-| `int stim_lock(void)` | Enters the critical section around the shared state (timebase, queue indices, timer event count) and returns the previous state |
-| `void stim_unlock(int state)` | Leaves the critical section and restores the state returned by `stim_lock()` |
-| `STIM_ACQUIRE()` | Ordering barrier taken after a queue index has been loaded and before the entry it publishes is read |
-| `STIM_RELEASE()` | Ordering barrier taken right before the queue index that publishes an entry is stored |
+| `int stim_lock(void)` | Enters the critical section around the shared state (timebase, event count, queue producer side); returns the previous state |
+| `void stim_unlock(int state)` | Leaves the critical section and restores the state from `stim_lock()` |
+| `STIM_ACQUIRE()` | Ordering barrier after a queue index load, before the entry it publishes is accessed |
+| `STIM_RELEASE()` | Ordering barrier before the queue index that publishes an entry is stored |
 
 ### Default implementation
 
-The shipped hooks are all no-ops. They can be used as they are, without writing any porting code, on a 32-bit single-core target or while a group is used by a single execution context: the timebase, the queue indices and the expiration count are all naturally aligned values of 32 bits or less, so a single-context access cannot be torn and no ordering barrier is needed.
+The shipped hooks are no-ops. They are sufficient on a 32-bit single-core target or while a group is used by one execution context: the timebase, queue indices and event count are naturally aligned and at most 32 bits, so a single-context access cannot tear and needs no ordering barrier.
 
 ### Example: bare metal
 
-The timebase is normally incremented from a SysTick or timer interrupt handler while the main loop polls, so the lock has to save and restore the interrupt mask. A single core needs no ordering barrier, so `STIM_ACQUIRE()` / `STIM_RELEASE()` keep their shipped definition.
+The timebase is normally incremented from a SysTick or timer ISR while the main loop polls, so the lock must save and restore the interrupt mask; a single core needs no ordering barrier.
 
 ```c
 /* simpletimer_port.h */
@@ -69,7 +65,7 @@ static inline void stim_unlock(int stim_lock_state) {
 
 ### Example: RTOS
 
-Use the critical section of the RTOS: disabling interrupts alone does not cover a task switch inside the critical section. `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()` are nestable, so the saved state is unused; with RT-Thread use `rt_enter_critical()` / `rt_exit_critical()`. A mutex is not an option here, because the hooks are also taken by `stim_start_timer()` and `stim_stop_timer()`, which may be called from an interrupt handler.
+The hooks run in both contexts: `stim_timebase_inc()` normally runs in SysTick, `stim_poll()` / `stim_dispatch()` in tasks, and `stim_start_timer()` / `stim_stop_timer()` in either. Select the FreeRTOS critical section with `xPortIsInsideInterrupt()` (Cortex-M ports):
 
 ```c
 /* simpletimer_port.h */
@@ -77,25 +73,38 @@ Use the critical section of the RTOS: disabling interrupts alone does not cover 
 #include "task.h"
 
 static inline int stim_lock(void) {
+    if (xPortIsInsideInterrupt()) {
+        return (int)taskENTER_CRITICAL_FROM_ISR();
+    }
     taskENTER_CRITICAL();
     return 0;
 }
 
 static inline void stim_unlock(int stim_lock_state) {
-    (void)stim_lock_state;
-    taskEXIT_CRITICAL();
+    if (xPortIsInsideInterrupt()) {
+        taskEXIT_CRITICAL_FROM_ISR((UBaseType_t)stim_lock_state);
+    } else {
+        taskEXIT_CRITICAL();
+    }
 }
 ```
 
+`taskENTER_CRITICAL_FROM_ISR()` requires an ISR priority at or below `configMAX_SYSCALL_INTERRUPT_PRIORITY` (numerically greater than or equal to it on Cortex-M); SysTick normally qualifies. If the timebase runs in a task and every hook call is in a task, use `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()`. A mutex is not ISR-safe.
+
+Start timers after `vTaskStartScheduler()`: a task-context critical section entered before the scheduler starts leaves interrupts masked on Cortex-M until it starts.
+
+A single core needs no ordering barrier, so keep the shipped `STIM_ACQUIRE()` / `STIM_RELEASE()`.
+
 ### Example: multi-core
 
-A lock shared by every core and real ordering barriers are both required: `volatile` alone provides no ordering, so one core could otherwise observe a queue index before the entry it publishes. Mask the local interrupts before taking the spinlock, because a spinlock that does not mask them deadlocks as soon as an ISR preempts the context holding it.
+One lock must be shared by every core, and the queue needs real ordering barriers: `volatile` alone gives no ordering, so a core could see the index before the entry. Mask local interrupts before taking the spinlock; otherwise an ISR that preempts the holder deadlocks.
 
 ```c
 /* simpletimer_port.h */
 #include "cmsis_compiler.h"
 
-/* stim_spinlock and spin_lock() / spin_unlock() come from the SoC */
+/* stim_spinlock is defined once by the SoC support code;
+   spin_lock() / spin_unlock() come from the SoC */
 static inline int stim_lock(void) {
     int state = __get_PRIMASK();
     __disable_irq();
@@ -112,36 +121,14 @@ static inline void stim_unlock(int stim_lock_state) {
 #define STIM_RELEASE() __DMB()
 ```
 
-### Example: hosted target (Linux)
+The port header is expanded once per translation unit, so define `stim_spinlock` exactly once for the whole program (SoC code or one `.c` file) and only declare it `extern` here; per-TU copies do not exclude each other.
 
-For host tools, unit tests, simulations and user-space Linux drivers, the default hooks are enough while a single thread uses the group. When several threads share a group, use a mutex and real fences if the host has a weak memory model.
-
-```c
-/* simpletimer_port.h */
-#include <pthread.h>
-
-static pthread_mutex_t stim_mutex = PTHREAD_MUTEX_INITIALIZER;
-
-static inline int stim_lock(void) {
-    pthread_mutex_lock(&stim_mutex);
-    return 0;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    (void)stim_lock_state;
-    pthread_mutex_unlock(&stim_mutex);
-}
-
-#define STIM_ACQUIRE() __atomic_thread_fence(__ATOMIC_ACQUIRE)
-#define STIM_RELEASE() __atomic_thread_fence(__ATOMIC_RELEASE)
-```
-
-`simpletimer_port.h` is expanded once per translation unit that includes the library header, so the mutex above exists once per translation unit: when several modules use the library, define the mutex in one `.c` file and declare it `extern` here instead.
+The hooks never nest, so a non-recursive spinlock is enough. It must provide acquire/release semantics, and the critical section must stay short. `STIM_ACQUIRE()` / `STIM_RELEASE()` order the queue handoff only; they do not replace the lock. With non-coherent caches, barriers are not enough: use non-cacheable memory or explicit cache maintenance.
 
 ### Notes
 
-* Keep the hooks stateless and let a nested lock/unlock pair restore the state of the outermost pair: a `static inline` definition is private to each translation unit, so a function-local static variable would exist once per translation unit instead of once per program
-* The lock is taken by every producer (`stim_timebase_inc()`, `stim_start_timer()`, `stim_stop_timer()`, `stim_set_event_count()` and `stim_get_event_count()`) and by `stim_poll()`, which locks the timebase, the event count and the queue indices it touches
+* Keep the hooks stateless: a `static inline` definition is private per translation unit, so a function-local static would exist once per TU, not once per program; if nesting is supported, unlock must restore the outermost state
+* The lock is taken by `stim_timebase_inc()`, `stim_start_timer()`, `stim_stop_timer()`, `stim_set_event_count()`, `stim_get_event_count()` and `stim_poll()`; it also serializes command producers. Each queue's single consumer updates its read index lock-free, using `STIM_ACQUIRE()` / `STIM_RELEASE()`
 
 ## Usage
 
