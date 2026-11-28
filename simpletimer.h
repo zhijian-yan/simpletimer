@@ -38,13 +38,32 @@ extern "C" {
 #endif
 
 /**
+ * @brief Tick counter type.
+ *
+ * Type of the timebase, the timer periods and the expiration times. It must be
+ * an unsigned integer type; STIM_MAX_PERIOD_TICKS is derived from it and
+ * stim_tick_diff_t must be its signed counterpart.
+ */
+typedef uint32_t stim_tick_t;
+
+/**
+ * @brief Signed tick difference type.
+ *
+ * Signed integer type of the same width as stim_tick_t. The ordered list and
+ * stim_poll() cast tick differences to it, so change both typedefs together and
+ * keep the same width.
+ */
+typedef int32_t stim_tick_diff_t;
+
+/**
  * @brief Maximum timer period in ticks.
  *
- * A period must be in [1, STIM_MAX_PERIOD_TICKS]. Keeping it below 2^31 lets
- * stim_poll() compare ticks with a plain signed difference, so expiration stays
- * correct when the timebase wraps around.
+ * A period must be in [1, STIM_MAX_PERIOD_TICKS]. It is half the maximum value
+ * of stim_tick_t, which leaves room for stim_poll() to compare ticks with a
+ * plain signed difference, so expiration stays correct when the timebase wraps
+ * around.
  */
-#define STIM_MAX_PERIOD_TICKS (((uint32_t)(-1)) >> 1)
+#define STIM_MAX_PERIOD_TICKS (((stim_tick_t)(-1)) >> 1)
 /**
  * @brief Maximum number of elements of a queue buffer.
  *
@@ -100,9 +119,9 @@ typedef struct {
     /**
      * Absolute timebase tick of the next expiration; managed by the library.
      */
-    uint32_t expire_ticks;
+    stim_tick_t expire_ticks;
     /** Timer period in ticks, set by stim_init_timer(). */
-    uint32_t period_ticks;
+    stim_tick_t period_ticks;
     /**
      * Number of expirations so far, incremented once per elapsed period; read
      * and written through stim_get_event_count() and stim_set_event_count(),
@@ -160,7 +179,7 @@ typedef struct {
  */
 typedef struct {
     /** Free-running tick counter, incremented by stim_timebase_inc(). */
-    volatile uint32_t timebase_ticks;
+    volatile stim_tick_t timebase_ticks;
     /**
      * Expiration callback, invoked with the expired timer; may be NULL, in
      * which case expirations are only counted.
@@ -232,7 +251,7 @@ void stim_timebase_inc(stim_group_t *group);
  *       is called, so stop it with stim_stop_timer() and let stim_poll()
  *       process the stop command first.
  */
-void stim_init_timer(stim_t *timer, uint32_t period_ticks, void *user_data);
+void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
 /**
  * @brief Initialize a group.
  *
@@ -299,8 +318,8 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group);
  *       a time, and it must not be called from a callback.
  * @note Different groups are independent of each other and may be polled from
  *       different execution contexts.
- * @note The interval between two calls must stay below 2^31 ticks so that the
- *       overflow-safe tick comparison remains valid.
+ * @note The interval between two calls must not exceed STIM_MAX_PERIOD_TICKS
+ *       ticks so that the overflow-safe tick comparison remains valid.
  */
 int stim_poll(stim_group_t *group);
 /**

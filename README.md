@@ -15,7 +15,6 @@
 ## Features
 
 * Group-based management: the timers of a group share the timebase, the callback and the queues
-* Periods configurable from 1 to 2^31-1 ticks of the group timebase
 * Ordered intrusive doubly-linked list scheduler; the timer that expires first is at the head
 * O(1) expiration check and overflow-safe tick comparison
 * Catch-up: a timer that is behind reports one expiration per elapsed period
@@ -42,7 +41,7 @@ Porting SimpleTimer means implementing the four hooks in `simpletimer_port.h`; t
 
 ### Default implementation
 
-The shipped hooks are no-ops. They are sufficient on a 32-bit single-core target or while a group is used by one execution context: the timebase, queue indices and event count are naturally aligned and at most 32 bits, so a single-context access cannot tear and needs no ordering barrier.
+The shipped hooks are no-ops. They are sufficient on a 32-bit single-core target or while a group is used by one execution context: with the default tick type, the timebase, queue indices and event count are naturally aligned and at most 32 bits, so a single-context access cannot tear and needs no ordering barrier.
 
 ### Example: bare metal
 
@@ -184,9 +183,12 @@ stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 * Both sizes must be a power of two in `[STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE]`. One slot of each ring stays free, so 16 elements hold at most 15 pending commands or events
 * `expired_cb` may be a null pointer (`0`), in which case expirations are only counted
 * Both buffers are referenced rather than copied and must stay valid for the lifetime of the group
+* `stim_tick_t` is the unsigned tick type (`uint32_t` by default) of the timebase, the periods and the expiration times; `STIM_MAX_PERIOD_TICKS` is derived from it, and `stim_tick_diff_t` must be its signed counterpart of the same width
 * The period must be in `[1, STIM_MAX_PERIOD_TICKS]`; `stim_init_timer()` clears the timer state, so the period and the user data are passed there
 * Start and stop are asynchronous: they only post a command, and the timer really starts or stops when `stim_poll()` processes it
 * A running timer must not be copied or moved, because the group keeps a pointer to the node embedded in it, and `stim_init_timer()` must not be called on a timer that is still linked in a group
+
+`stim_tick_t` and `stim_tick_diff_t` are the only width-dependent types: change both together, keeping the same width, to adjust the timebase range.
 
 ### 3. Update the timebase, poll and dispatch
 
@@ -203,7 +205,7 @@ for (;;) {
 }
 ```
 
-Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the events (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full. Keep an immediate callback short, because it runs inside `stim_poll()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must stay below 2^31 ticks.
+Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the events (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full. Keep an immediate callback short, because it runs inside `stim_poll()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
 
 ### 4. Complete example
 
