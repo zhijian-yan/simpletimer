@@ -233,8 +233,10 @@ typedef struct {
  * every timer of the group.
  *
  * @param group Group the timers belong to; must not be NULL.
+ *
+ * @return 0 on success; -1 if group is NULL.
  */
-void stim_timebase_inc(stim_group_t *group);
+int stim_timebase_inc(stim_group_t *group);
 /**
  * @brief Initialize a timer.
  *
@@ -247,11 +249,13 @@ void stim_timebase_inc(stim_group_t *group);
  * @param user_data User data, available to the callback as timer->user_data;
  *                  may be NULL.
  *
+ * @return 0 on success; -1 if timer is NULL or period_ticks is out of range.
+ *
  * @note The timer must not be linked in a group's timer list when this function
  *       is called, so stop it with stim_stop_timer() and let stim_poll()
  *       process the stop command first.
  */
-void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
+int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
 /**
  * @brief Initialize a group.
  *
@@ -261,6 +265,9 @@ void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
  * @param group Group object; must not be NULL.
  * @param config Group configuration; must not be NULL and is only read.
  *
+ * @return 0 on success; -1 if group or config is NULL, or a queue buffer or
+ *         queue size is invalid.
+ *
  * @note config->command_buffer must not be NULL, and
  *       config->command_queue_size must be a power of two between
  *       STIM_MIN_QUEUE_SIZE and STIM_MAX_QUEUE_SIZE.
@@ -269,7 +276,7 @@ void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
  * @note The queue buffers are referenced, not copied, so both must stay valid
  *       for the lifetime of the group.
  */
-void stim_init_group(stim_group_t *group, stim_group_config_t *config);
+int stim_init_group(stim_group_t *group, stim_group_config_t *config);
 /**
  * @brief Start a timer.
  *
@@ -279,7 +286,8 @@ void stim_init_group(stim_group_t *group, stim_group_config_t *config);
  * @param timer Timer object; must have been initialized with stim_init_timer()
  *              and must belong to group.
  * @param group Group the timer belongs to; must not be NULL.
- * @return 0 on success, non-zero if the command queue is full.
+ * @return 0 on success, non-zero if the command queue is full; -1 if timer or
+ *         group is NULL.
  *
  * @note Starting a timer that is already running has no effect.
  * @note A timer may be used with one group at a time.
@@ -293,7 +301,8 @@ int stim_start_timer(stim_t *timer, stim_group_t *group);
  *
  * @param timer Timer object; must be the timer that was started with group.
  * @param group Group the timer belongs to; must not be NULL.
- * @return 0 on success, non-zero if the command queue is full.
+ * @return 0 on success, non-zero if the command queue is full; -1 if timer or
+ *         group is NULL.
  *
  * @note This operation is asynchronous: it takes effect only once stim_poll()
  *       has run.
@@ -312,7 +321,7 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group);
  *
  * @param group Group the timers belong to; must not be NULL.
  * @return Number of expiration events dropped because the expired-event queue
- *         was full; always 0 in immediate mode.
+ *         was full; always 0 in immediate mode. -1 if group is NULL.
  *
  * @note For a given group, only one execution context may call this function at
  *       a time, and it must not be called from a callback.
@@ -331,13 +340,15 @@ int stim_poll(stim_group_t *group);
  * @param max_event_count Maximum number of events processed by this call.
  * @param group Group the timers belong to; must not be NULL.
  *
+ * @return 0 on success; -1 if group is NULL.
+ *
  * @note For a given group, only one execution context may call this function at
  *       a time: it is the single-consumer side of the group's expired-event
  *       queue, while stim_poll() is the producer.
  * @note Different groups are independent of each other and may be dispatched
  *       from different execution contexts.
  */
-void stim_dispatch(uint8_t max_event_count, stim_group_t *group);
+int stim_dispatch(uint8_t max_event_count, stim_group_t *group);
 /**
  * @brief Set the timer event count.
  *
@@ -347,9 +358,11 @@ void stim_dispatch(uint8_t max_event_count, stim_group_t *group);
  * @param timer Timer object; must not be NULL.
  * @param event_count New event count; pass 0 to reset the counter.
  *
+ * @return 0 on success; -1 if timer is NULL.
+ *
  * @note The count is a uint16_t and wraps around after 65535 expirations.
  */
-void stim_set_event_count(stim_t *timer, uint16_t event_count);
+int stim_set_event_count(stim_t *timer, uint16_t event_count);
 /**
  * @brief Get the timer event count.
  *
@@ -357,9 +370,9 @@ void stim_set_event_count(stim_t *timer, uint16_t event_count);
  * from any execution context.
  *
  * @param timer Timer object; must not be NULL.
- * @return Current event count, that is the number of expirations so far.
+ * @return Current event count, in the range 0 to 65535; -1 if timer is NULL.
  */
-uint16_t stim_get_event_count(const stim_t *timer);
+int stim_get_event_count(const stim_t *timer);
 
 #ifdef __cplusplus
 }

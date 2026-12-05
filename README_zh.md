@@ -174,7 +174,7 @@ stim_init_group(&group, &config);
 stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0);
 stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 
-(void)stim_start_timer(&timers[0], &group); /* 非 0 表示命令队列已满 */
+(void)stim_start_timer(&timers[0], &group); /* 非 0 表示命令队列已满或参数非法 */
 (void)stim_start_timer(&timers[1], &group);
 ```
 
@@ -186,6 +186,8 @@ stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 * 周期必须位于 `[1, STIM_MAX_PERIOD_TICKS]` 之间；`stim_init_timer()` 会清零定时器状态，周期与用户数据在此传入
 * 启动与停止均为异步操作：仅向命令队列投递命令，真正的启动或停止发生在 `stim_poll()` 处理该命令时
 * 运行中的定时器不可拷贝或移动，因为分组持有其内嵌节点的指针；也不可对仍挂载在分组链表中的定时器调用 `stim_init_timer()`
+* `stim_init_group()` 与 `stim_init_timer()` 成功返回 0，必需参数为 NULL、配置非法或周期越界时返回 -1
+* `stim_start_timer()` / `stim_stop_timer()` 成功返回 0，命令队列已满时返回非 0，参数为 NULL 时返回 -1；`stim_timebase_inc()`、`stim_dispatch()` 与 `stim_set_event_count()` 成功返回 0、参数为 NULL 时返回 -1，`stim_get_event_count()` 返回当前计数、定时器为 NULL 时返回 -1
 
 `stim_tick_t` 与 `stim_tick_diff_t` 是仅有的宽度相关类型：需要调整时基范围时，将两者一起修改并保持宽度一致
 
@@ -194,17 +196,17 @@ stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 ```c
 /* 由 1ms 的 SysTick 中断调用 */
 void systick_handler(void) {
-    stim_timebase_inc(&group);
+    (void)stim_timebase_inc(&group);
 }
 
 for (;;) {
-    stim_poll(&group);        /* 处理命令并检查到期 */
-    stim_dispatch(8, &group); /* 仅延迟模式需要 */
+    (void)stim_poll(&group);        /* 处理命令并检查到期 */
+    (void)stim_dispatch(8, &group); /* 仅延迟模式需要 */
     /* 在此处理 heartbeat_flag 与 sample_flag */
 }
 ```
 
-每个分组都必须以固定频率调用 `stim_timebase_inc()`，时基的一个 tick 即所有周期的分辨率。`stim_poll()` 在立即模式（`STIM_CALLBACK_MODE_IMMEDIATE`）下直接执行到期回调，在延迟模式（`STIM_CALLBACK_MODE_DEFERRED`）下将到期事件入队，其返回值为因到期事件队列已满而丢弃的事件数。立即模式的回调在 `stim_poll()` 中执行，应保持简短。同一分组中，`stim_poll()` 与 `stim_dispatch()` 各自只接受一个执行上下文，且不可在回调中调用 `stim_poll()`，两次调用的间隔不得超过 `STIM_MAX_PERIOD_TICKS` 个 tick
+每个分组都必须以固定频率调用 `stim_timebase_inc()`，时基的一个 tick 即所有周期的分辨率。`stim_poll()` 在立即模式（`STIM_CALLBACK_MODE_IMMEDIATE`）下直接执行到期回调，在延迟模式（`STIM_CALLBACK_MODE_DEFERRED`）下将到期事件入队，其返回值为因到期事件队列已满而丢弃的事件数，`group` 为 NULL 时返回 -1。立即模式的回调在 `stim_poll()` 中执行，应保持简短。同一分组中，`stim_poll()` 与 `stim_dispatch()` 各自只接受一个执行上下文，且不可在回调中调用 `stim_poll()`，两次调用的间隔不得超过 `STIM_MAX_PERIOD_TICKS` 个 tick
 
 ### 4. 完整示例
 
@@ -233,7 +235,7 @@ static void timer_expired_cb(stim_t *timer) {
 
 /* 由 1ms 的 SysTick 中断调用 */
 void systick_handler(void) {
-    stim_timebase_inc(&group);
+    (void)stim_timebase_inc(&group);
 }
 
 int main(void) {
@@ -245,17 +247,20 @@ int main(void) {
         .expired_buffer = expired_buffer,
         .expired_queue_size = 16,
     };
-    stim_init_group(&group, &config);
+    if (stim_init_group(&group, &config) != 0)
+        return -1;
 
-    stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0);
-    stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
+    if (stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0) != 0)
+        return -1;
+    if (stim_init_timer(&timers[1], SAMPLE_TICKS, 0) != 0)
+        return -1;
 
     (void)stim_start_timer(&timers[0], &group);
     (void)stim_start_timer(&timers[1], &group);
 
     for (;;) {
-        stim_poll(&group);
-        stim_dispatch(8, &group);
+        (void)stim_poll(&group);
+        (void)stim_dispatch(8, &group);
         /* 在此处理 heartbeat_flag 与 sample_flag */
     }
 }

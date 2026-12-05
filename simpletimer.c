@@ -2,33 +2,39 @@
 // Copyright (c) 2025-2026 Zhijian Yan
 
 #include "simpletimer.h"
-#include <assert.h>
 #include <stddef.h>
 #include <string.h>
 
-#define STIM_STATE_STOPPED      0
-#define STIM_STATE_RUNNING      1
+#define STIM_STATE_STOPPED 0
+#define STIM_STATE_RUNNING 1
 
-#define STIM_COMMAND_STOP       0
-#define STIM_COMMAND_START      1
+#define STIM_COMMAND_STOP  0
+#define STIM_COMMAND_START 1
 
-#define stim_check_param(param) assert((param) != 0)
-#define stim_is_pow2(val)       (!(val == 0 || val & (val - 1)))
+#define stim_check_param(param) \
+    do {                        \
+        if ((param) == 0)       \
+            return -1;          \
+    } while (0)
+
+#define stim_is_pow2(val) (!(val == 0 || val & (val - 1)))
+
 #define stim_period_out_of_range(period) \
     (period > STIM_MAX_PERIOD_TICKS || period == 0)
+
 #define stim_container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
 
-void stim_timebase_inc(stim_group_t *group) {
+int stim_timebase_inc(stim_group_t *group) {
     stim_check_param(group);
     int stim_lock_state;
     stim_lock_state = stim_lock();
     group->timebase_ticks += 1;
     stim_unlock(stim_lock_state);
+    return 0;
 }
 
 static stim_tick_t stim_get_timebase(stim_group_t *group) {
-    stim_check_param(group);
     int stim_lock_state;
     stim_lock_state = stim_lock();
     stim_tick_t ticks = group->timebase_ticks;
@@ -67,7 +73,6 @@ static void stim_list_add(stim_t *timer, struct stim_node *head,
                           stim_tick_t now) {
     struct stim_node *posi;
     struct stim_node *node = &timer->node;
-    stim_check_param(node->next != NULL && node->prev != NULL);
     if (node->next == node) {
         for (posi = head->next; posi != head; posi = posi->next) {
             stim_t *entry = stim_container_of(posi, stim_t, node);
@@ -93,7 +98,7 @@ static void stim_list_del(stim_t *timer) {
     }
 }
 
-void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
+int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
     stim_check_param(timer);
     stim_check_param(!stim_period_out_of_range(period_ticks));
     memset(timer, 0, sizeof(stim_t));
@@ -102,9 +107,10 @@ void stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
     timer->state = STIM_STATE_STOPPED;
     timer->node.next = &timer->node;
     timer->node.prev = &timer->node;
+    return 0;
 }
 
-void stim_init_group(stim_group_t *group, stim_group_config_t *config) {
+int stim_init_group(stim_group_t *group, stim_group_config_t *config) {
     stim_check_param(group);
     stim_check_param(config);
     stim_check_param(config->command_buffer);
@@ -126,6 +132,7 @@ void stim_init_group(stim_group_t *group, stim_group_config_t *config) {
     group->expired_queue.capacity = (uint8_t)(config->expired_queue_size - 1);
     group->head.next = &group->head;
     group->head.prev = &group->head;
+    return 0;
 }
 
 int stim_start_timer(stim_t *timer, stim_group_t *group) {
@@ -192,7 +199,7 @@ int stim_poll(stim_group_t *group) {
     return ret;
 }
 
-void stim_dispatch(uint8_t max_event_count, stim_group_t *group) {
+int stim_dispatch(uint8_t max_event_count, stim_group_t *group) {
     stim_check_param(group);
     stim_message_t message;
     while (max_event_count > 0 &&
@@ -200,19 +207,21 @@ void stim_dispatch(uint8_t max_event_count, stim_group_t *group) {
         max_event_count -= 1;
         group->expired_cb(message.timer);
     }
+    return 0;
 }
 
-void stim_set_event_count(stim_t *timer, uint16_t event_count) {
+int stim_set_event_count(stim_t *timer, uint16_t event_count) {
     stim_check_param(timer);
     int stim_lock_state = stim_lock();
     timer->event_count = event_count;
     stim_unlock(stim_lock_state);
+    return 0;
 }
 
-uint16_t stim_get_event_count(const stim_t *timer) {
+int stim_get_event_count(const stim_t *timer) {
     stim_check_param(timer);
     int stim_lock_state = stim_lock();
     uint16_t event_count = timer->event_count;
     stim_unlock(stim_lock_state);
-    return event_count;
+    return (int)event_count;
 }

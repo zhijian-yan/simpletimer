@@ -175,7 +175,7 @@ stim_init_group(&group, &config);
 stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0);
 stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 
-(void)stim_start_timer(&timers[0], &group); /* non-zero: command queue full */
+(void)stim_start_timer(&timers[0], &group); /* non-zero: queue full or invalid argument */
 (void)stim_start_timer(&timers[1], &group);
 ```
 
@@ -187,6 +187,8 @@ stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 * The period must be in `[1, STIM_MAX_PERIOD_TICKS]`; `stim_init_timer()` clears the timer state, so the period and the user data are passed there
 * Start and stop are asynchronous: they only post a command, and the timer really starts or stops when `stim_poll()` processes it
 * A running timer must not be copied or moved, because the group keeps a pointer to the node embedded in it, and `stim_init_timer()` must not be called on a timer that is still linked in a group
+* `stim_init_group()` and `stim_init_timer()` return 0 on success and -1 when a required argument is NULL, the configuration is invalid or the period is out of range
+* `stim_start_timer()` / `stim_stop_timer()` return 0 on success, non-zero when the command queue is full and -1 for a NULL argument; `stim_timebase_inc()`, `stim_dispatch()` and `stim_set_event_count()` return 0 on success and -1 for a NULL argument, while `stim_get_event_count()` returns the current count or -1 for a NULL timer
 
 `stim_tick_t` and `stim_tick_diff_t` are the only width-dependent types: change both together, keeping the same width, to adjust the timebase range.
 
@@ -195,17 +197,17 @@ stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
 ```c
 /* Called by the 1 ms SysTick interrupt */
 void systick_handler(void) {
-    stim_timebase_inc(&group);
+    (void)stim_timebase_inc(&group);
 }
 
 for (;;) {
-    stim_poll(&group);        /* applies the commands, checks the expirations */
-    stim_dispatch(8, &group); /* deferred mode only */
+    (void)stim_poll(&group);        /* applies the commands, checks the expirations */
+    (void)stim_dispatch(8, &group); /* deferred mode only */
     /* handle heartbeat_flag and sample_flag here */
 }
 ```
 
-Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the events (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full. Keep an immediate callback short, because it runs inside `stim_poll()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
+Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the events (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full, or -1 when `group` is NULL. Keep an immediate callback short, because it runs inside `stim_poll()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
 
 ### 4. Complete example
 
@@ -234,7 +236,7 @@ static void timer_expired_cb(stim_t *timer) {
 
 /* Called by the 1 ms SysTick interrupt */
 void systick_handler(void) {
-    stim_timebase_inc(&group);
+    (void)stim_timebase_inc(&group);
 }
 
 int main(void) {
@@ -246,17 +248,20 @@ int main(void) {
         .expired_buffer = expired_buffer,
         .expired_queue_size = 16,
     };
-    stim_init_group(&group, &config);
+    if (stim_init_group(&group, &config) != 0)
+        return -1;
 
-    stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0);
-    stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
+    if (stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0) != 0)
+        return -1;
+    if (stim_init_timer(&timers[1], SAMPLE_TICKS, 0) != 0)
+        return -1;
 
     (void)stim_start_timer(&timers[0], &group);
     (void)stim_start_timer(&timers[1], &group);
 
     for (;;) {
-        stim_poll(&group);
-        stim_dispatch(8, &group);
+        (void)stim_poll(&group);
+        (void)stim_dispatch(8, &group);
         /* handle heartbeat_flag and sample_flag here */
     }
 }
