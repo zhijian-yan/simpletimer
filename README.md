@@ -41,7 +41,7 @@ Porting SimpleTimer means implementing the four hooks in `simpletimer_port.h`; t
 
 ### Default implementation
 
-The shipped hooks are no-ops. They are sufficient on a 32-bit single-core target or while a group is used by one execution context: with the default tick type, the timebase, queue indices and event count are naturally aligned and at most 32 bits, so a single-context access cannot tear and needs no ordering barrier.
+The shipped hooks are no-ops: the ordering barriers are sufficient on a single core, while the lock is sufficient only while a group is used by one execution context. The timebase, queue indices and event count are at most 32 bits and naturally aligned, so no access can tear.
 
 ### Example: bare metal
 
@@ -49,7 +49,7 @@ The timebase is normally incremented from a SysTick or timer ISR while the main 
 
 ```c
 /* simpletimer_port.h */
-#include "cmsis_compiler.h" /* CMSIS 5; include core_cm*.h on older versions */
+#include "cmsis_compiler.h"
 
 static inline int stim_lock(void) {
     int state = __get_PRIMASK();
@@ -136,34 +136,29 @@ The hooks never nest, so a non-recursive spinlock is enough. It must provide acq
 ```c
 #include "simpletimer.h"
 
-#define TIMER_NUM       2
-#define HEARTBEAT_TICKS 1000 /* 1 s with a 1 ms timebase */
-#define SAMPLE_TICKS    100  /* 100 ms */
+#define LED_TICKS 500 /* 500 ms with a 1 ms timebase */
 
-static stim_t timers[TIMER_NUM];
+static stim_t led_timer;
 static stim_group_t group;
 static stim_message_t command_buffer[16]; /* start/stop commands */
 static stim_message_t expired_buffer[16]; /* expiration events, deferred mode */
 
-/* Set by the callback, handled by the main loop */
-static volatile uint8_t heartbeat_flag;
-static volatile uint8_t sample_flag;
+extern void led_toggle(void); /* application GPIO */
 
-static void timer_expired_cb(stim_t *timer) {
-    if (timer == &timers[0])
-        heartbeat_flag = 1;
-    else
-        sample_flag = 1;
+/* Toggle the LED every LED_TICKS */
+static void led_expired_cb(stim_t *timer) {
+    (void)timer;
+    led_toggle();
 }
 ```
 
-The callback receives the timer, so the timers are told apart by comparing that pointer, or through `timer->user_data`, which is stored by `stim_init_timer()`.
+The callback receives the expired timer; with several timers, tell them apart by comparing that pointer or by using `timer->user_data`, which is stored by `stim_init_timer()`.
 
-### 2. Initialize the group and the timers
+### 2. Initialize the group and the timer
 
 ```c
 stim_group_config_t config = {
-    .expired_cb = timer_expired_cb,
+    .expired_cb = led_expired_cb,
     .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
     .command_buffer = command_buffer,
     .command_queue_size = 16,
@@ -172,23 +167,20 @@ stim_group_config_t config = {
 };
 stim_init_group(&group, &config);
 
-stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0);
-stim_init_timer(&timers[1], SAMPLE_TICKS, 0);
+stim_init_timer(&led_timer, LED_TICKS, 0);
 
-(void)stim_start_timer(&timers[0], &group); /* non-zero: queue full or invalid argument */
-(void)stim_start_timer(&timers[1], &group);
+(void)stim_start_timer(&led_timer, &group); /* non-zero: queue full or invalid argument */
 ```
 
 * `command_buffer` / `command_queue_size` are mandatory; `expired_buffer` / `expired_queue_size` are required in `STIM_CALLBACK_MODE_DEFERRED` only
-* Both sizes must be a power of two in `[STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE]`. One slot of each ring stays free, so 16 elements hold at most 15 pending commands or events
+* Queue sizes must be powers of two in `[STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE]`; the expired-event queue size is checked only in deferred mode. One slot of each ring stays free, so 16 elements hold at most 15 pending commands or events
 * `expired_cb` may be a null pointer (`0`), in which case expirations are only counted
 * Both buffers are referenced rather than copied and must stay valid for the lifetime of the group
 * `stim_tick_t` is the unsigned tick type (`uint32_t` by default) of the timebase, the periods and the expiration times; `STIM_MAX_PERIOD_TICKS` is derived from it, and `stim_tick_diff_t` must be its signed counterpart of the same width
 * The period must be in `[1, STIM_MAX_PERIOD_TICKS]`; `stim_init_timer()` clears the timer state, so the period and the user data are passed there
 * Start and stop are asynchronous: they only post a command, and the timer really starts or stops when `stim_poll()` processes it
 * A running timer must not be copied or moved, because the group keeps a pointer to the node embedded in it, and `stim_init_timer()` must not be called on a timer that is still linked in a group
-* `stim_init_group()` and `stim_init_timer()` return 0 on success and -1 when a required argument is NULL, the configuration is invalid or the period is out of range
-* `stim_start_timer()` / `stim_stop_timer()` return 0 on success, non-zero when the command queue is full and -1 for a NULL argument; `stim_timebase_inc()`, `stim_dispatch()` and `stim_set_event_count()` return 0 on success and -1 for a NULL argument, while `stim_get_event_count()` returns the current count or -1 for a NULL timer
+* All functions validate their arguments: an invalid argument returns -1, and a successful call returns 0 except `stim_poll()` (number of dropped events) and `stim_get_event_count()` (the count). `stim_start_timer()` / `stim_stop_timer()` also return non-zero when the command queue is full
 
 `stim_tick_t` and `stim_tick_diff_t` are the only width-dependent types: change both together, keeping the same width, to adjust the timebase range.
 
@@ -202,36 +194,30 @@ void systick_handler(void) {
 
 for (;;) {
     (void)stim_poll(&group);        /* applies the commands, checks the expirations */
-    (void)stim_dispatch(8, &group); /* deferred mode only */
-    /* handle heartbeat_flag and sample_flag here */
+    (void)stim_dispatch(8, &group); /* runs led_expired_cb (deferred mode) */
 }
 ```
 
-Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the events (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full, or -1 when `group` is NULL. Keep an immediate callback short, because it runs inside `stim_poll()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
+Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the event (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full, or -1 when `group` is NULL. Keep the callback short: immediate mode runs it inside `stim_poll()`, deferred mode runs it inside `stim_dispatch()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
 
 ### 4. Complete example
 
 ```c
 #include "simpletimer.h"
 
-#define TIMER_NUM       2
-#define HEARTBEAT_TICKS 1000 /* 1 s with a 1 ms timebase */
-#define SAMPLE_TICKS    100  /* 100 ms */
+#define LED_TICKS 500 /* 500 ms with a 1 ms timebase */
 
-static stim_t timers[TIMER_NUM];
+static stim_t led_timer;
 static stim_group_t group;
 static stim_message_t command_buffer[16];
 static stim_message_t expired_buffer[16];
 
-/* Set by the callback, handled by the main loop */
-static volatile uint8_t heartbeat_flag;
-static volatile uint8_t sample_flag;
+extern void led_toggle(void); /* application GPIO */
 
-static void timer_expired_cb(stim_t *timer) {
-    if (timer == &timers[0])
-        heartbeat_flag = 1;
-    else
-        sample_flag = 1;
+/* Toggle the LED every LED_TICKS */
+static void led_expired_cb(stim_t *timer) {
+    (void)timer;
+    led_toggle();
 }
 
 /* Called by the 1 ms SysTick interrupt */
@@ -241,7 +227,7 @@ void systick_handler(void) {
 
 int main(void) {
     stim_group_config_t config = {
-        .expired_cb = timer_expired_cb,
+        .expired_cb = led_expired_cb,
         .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
         .command_buffer = command_buffer,
         .command_queue_size = 16,
@@ -251,18 +237,14 @@ int main(void) {
     if (stim_init_group(&group, &config) != 0)
         return -1;
 
-    if (stim_init_timer(&timers[0], HEARTBEAT_TICKS, 0) != 0)
-        return -1;
-    if (stim_init_timer(&timers[1], SAMPLE_TICKS, 0) != 0)
+    if (stim_init_timer(&led_timer, LED_TICKS, 0) != 0)
         return -1;
 
-    (void)stim_start_timer(&timers[0], &group);
-    (void)stim_start_timer(&timers[1], &group);
+    (void)stim_start_timer(&led_timer, &group);
 
     for (;;) {
         (void)stim_poll(&group);
         (void)stim_dispatch(8, &group);
-        /* handle heartbeat_flag and sample_flag here */
     }
 }
 ```
