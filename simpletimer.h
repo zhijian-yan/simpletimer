@@ -5,12 +5,10 @@
  * @file
  * @brief Public interface of SimpleTimer.
  *
- * Declares the timer object, the timer group that schedules it, and the queues
- * a group is configured with. The platform hooks live in simpletimer_port.h.
- *
- * A group is set up with stim_init_group() and its timers with
- * stim_init_timer(); the timers are then driven by stim_timebase_inc() and
- * stim_poll().
+ * Initialize a group and its periodic timers, then queue a start command for
+ * each timer. Advance the timebase with stim_timebase_inc(). Call stim_poll()
+ * to apply commands and process expirations. In deferred mode, deliver pending
+ * callbacks with stim_dispatch().
  */
 
 #ifndef SIMPLETIMER_H
@@ -21,11 +19,10 @@
 /**
  * @brief Platform port header.
  *
- * Define this macro to the name of the header providing the platform hooks
- * (stim_lock(), stim_unlock(), STIM_ACQUIRE() and STIM_RELEASE()) when the port
- * file lives outside the library tree, for example
- * -DSTIM_PORT_HEADER='"my_port.h"'. When it is not defined, the shipped
- * "simpletimer_port.h" next to this header is used.
+ * Define STIM_PORT_HEADER to select a custom port, for example
+ * -DSTIM_PORT_HEADER='"my_port.h"'. The header must provide stim_lock_state_t,
+ * stim_lock(), stim_unlock(), STIM_ACQUIRE() and STIM_RELEASE().
+ * The default port is "simpletimer_port.h" next to this header.
  */
 #ifdef STIM_PORT_HEADER
 #include STIM_PORT_HEADER
@@ -40,28 +37,26 @@ extern "C" {
 /**
  * @brief Tick counter type.
  *
- * Type of the timebase, the timer periods and the expiration times. It must be
- * an unsigned integer type; STIM_MAX_PERIOD_TICKS is derived from it and
- * stim_tick_diff_t must be its signed counterpart.
+ * Unsigned type for the timebase, periods and deadlines. It determines
+ * STIM_MAX_PERIOD_TICKS. Pair it with the signed type stim_tick_diff_t.
  */
 typedef uint32_t stim_tick_t;
 
 /**
  * @brief Signed tick difference type.
  *
- * Signed integer type of the same width as stim_tick_t. The ordered list and
- * stim_poll() cast tick differences to it, so change both typedefs together and
- * keep the same width.
+ * Keep the same width as stim_tick_t. Deadline ordering assumes converting
+ * a wrapped tick difference to this type yields the corresponding signed
+ * difference within the half-range window.
  */
 typedef int32_t stim_tick_diff_t;
 
 /**
  * @brief Maximum timer period in ticks.
  *
- * A period must be in [1, STIM_MAX_PERIOD_TICKS]. It is half the maximum value
- * of stim_tick_t, which leaves room for stim_poll() to compare ticks with a
- * plain signed difference, so expiration stays correct when the timebase wraps
- * around.
+ * Use periods in [1, STIM_MAX_PERIOD_TICKS]. Keep successive stim_poll()
+ * snapshots at most STIM_MAX_PERIOD_TICKS ticks apart while timers run so
+ * signed deadline comparisons remain valid across timebase wrap.
  */
 #define STIM_MAX_PERIOD_TICKS (((stim_tick_t)(-1)) >> 1)
 /**
@@ -81,35 +76,34 @@ typedef int32_t stim_tick_diff_t;
 /**
  * @brief Callback execution mode.
  *
- * Selects when the expiration callback runs.
+ * If expired_cb is NULL, both modes count expirations without notification.
  */
 typedef enum {
-    /** Expiration events are queued and executed later by stim_dispatch(). */
+    /** Queue timer pointers for callbacks in stim_dispatch(). */
     STIM_CALLBACK_MODE_DEFERRED = 0,
-    /** The callback is executed in stim_poll() as soon as a timer expires. */
+    /** Invoke the callback in stim_poll() for each processed expiration. */
     STIM_CALLBACK_MODE_IMMEDIATE,
 } stim_callback_mode_t;
 
 /**
  * @brief Intrusive list node.
  *
- * Links a stim_t into the ordered list of the group it runs in. Reserved for
- * internal use: the node is managed by the library and must not be modified by
- * the application.
+ * Links a running timer into its group's ordered list. Only the library
+ * should modify these links.
  */
 struct stim_node {
-    /** Next node; points to itself while the timer is not linked. */
+    /** Next node, or this node itself when unlinked. */
     struct stim_node *next;
-    /** Previous node; points to itself while the timer is not linked. */
+    /** Previous node, or this node itself when unlinked. */
     struct stim_node *prev;
 };
 
 /**
  * @brief Timer object.
  *
- * Create it with stim_init_timer(). A timer may be linked into one group at a
- * time, and because the group keeps a pointer to its node field, a timer that
- * is running must not be copied or moved in memory.
+ * Initialize in place with stim_init_timer(). Even a stopped timer contains
+ * links to its own node. Keep its address stable and use it with one group
+ * at a time. Queued commands and deferred callbacks retain its address.
  */
 typedef struct {
     /** Internal ordered-list node linking the timer into its group. */
@@ -117,32 +111,32 @@ typedef struct {
     /** User data, available to the expired callback as timer->user_data. */
     void *user_data;
     /**
-     * Absolute timebase tick of the next expiration; managed by the library.
+     * Absolute tick of the next expiration while running. The library
+     * advances this deadline before calling or queuing the callback.
      */
     stim_tick_t expire_ticks;
     /** Timer period in ticks, set by stim_init_timer(). */
     stim_tick_t period_ticks;
     /**
-     * Number of expirations so far, incremented once per elapsed period; read
-     * and written through stim_get_event_count() and stim_set_event_count(),
-     * which guard it with the lock abstraction.
+     * Incremented modulo 65536 for each expiration processed by stim_poll(),
+     * even if the notification is dropped. Start and stop preserve this value.
+     * Access it through stim_get_event_count() and stim_set_event_count().
      */
     volatile uint16_t event_count;
-    /** Internal state of the timer: 0 = stopped, 1 = running. */
+    /** Internal state (0 for stopped, 1 for running). */
     uint8_t state;
 } stim_t;
 
 /**
  * @brief Queue message.
  *
- * One entry of the command queue or of the expired-event queue. Applications
- * only need this type to provide queue storage; message contents are managed by
- * the library.
+ * Use this type to allocate command and expiration queue buffers. The library
+ * manages message contents.
  */
 typedef struct {
-    /** Timer the message refers to. */
+    /** Live timer pointer. No event count or deadline is saved here. */
     stim_t *timer;
-    /** Command to apply to the timer; only used in the command queue. */
+    /** Start or stop command. Unused in the expiration queue. */
     uint8_t command;
 } stim_message_t;
 
@@ -152,38 +146,35 @@ typedef struct {
  * Storage comes from stim_group_config_t by reference and must stay valid for
  * the group's lifetime.
  *
- * The command queue may have several producers, serialized by the lock; the
- * expired-event queue is written by stim_poll() only. Both queues have one
- * consumer.
+ * Multiple command producers require a working lock or external serialization.
+ * Only stim_poll() consumes commands and produces expiration messages.
+ * Only stim_dispatch() consumes expiration messages.
  */
 typedef struct {
-    /** Message storage; points to the buffer passed in the configuration. */
+    /** Application-provided array of messages. */
     stim_message_t *buffer;
     /**
-     * Index mask derived from the configured queue size: buffer holds capacity
-     * + 1 elements and at most capacity messages can be queued.
+     * Buffer length minus one. This is both the maximum number of pending
+     * messages and the mask used to wrap the indices.
      */
     uint8_t capacity;
-    /** Index of the next message to write; managed by the producers. */
+    /** Next slot for the producers to fill. */
     volatile uint8_t write_index;
-    /** Index of the next message to read; managed by the consumer. */
+    /** Next slot for the consumer to read. */
     volatile uint8_t read_index;
 } stim_queue_t;
 
 /**
  * @brief Timer group.
  *
- * Holds the timebase, the callbacks and the queues shared by a set of timers,
- * together with the ordered list of the timers currently running. Create it
- * with stim_init_group() rather than filling it in by hand.
+ * A group owns a timebase, queues, a shared callback and an ordered list of
+ * running timers. Initialize it in place with stim_init_group(). Keep its
+ * address stable because the list head contains links even when empty.
  */
 typedef struct {
     /** Free-running tick counter, incremented by stim_timebase_inc(). */
     volatile stim_tick_t timebase_ticks;
-    /**
-     * Expiration callback, invoked with the expired timer; may be NULL, in
-     * which case expirations are only counted.
-     */
+    /** Optional callback shared by the group's timers. */
     void (*expired_cb)(stim_t *timer);
     /** Callback execution mode, copied from the configuration. */
     stim_callback_mode_t callback_mode;
@@ -198,30 +189,28 @@ typedef struct {
 /**
  * @brief Group initialization configuration.
  *
- * Passed to stim_init_group(), which copies every field; the queue buffers it
- * points to are referenced rather than copied and must stay valid for the
- * lifetime of the group.
+ * Initialize all fields. A C99 designated initializer zeroes omitted fields.
+ * The configuration may go out of scope after stim_init_group(). Give each
+ * queue its own storage for the group's lifetime.
  */
 typedef struct {
-    /**
-     * Expiration callback; may be NULL, in which case expirations are only
-     * counted.
-     */
+    /** Callback for each delivered expiration. Use NULL to count only. */
     void (*expired_cb)(stim_t *timer);
-    /** Callback execution mode. */
+    /** Choose a defined mode. Zero selects deferred delivery. */
     stim_callback_mode_t callback_mode;
-    /** Storage for the command queue; must not be NULL. */
+    /** Required storage for the command queue. */
     stim_message_t *command_buffer;
-    /** Storage for the expired-event queue; required in deferred mode. */
+    /** Required in deferred mode even if expired_cb is NULL. */
     stim_message_t *expired_buffer;
     /**
-     * Number of elements of command_buffer: a power of two in
+     * Length of command_buffer in elements, a power of two in
      * [STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE].
      */
     uint16_t command_queue_size;
     /**
-     * Number of elements of expired_buffer: same rule as command_queue_size,
-     * and required in deferred mode.
+     * Length of expired_buffer in elements. Deferred mode uses the same
+     * bounds as command_queue_size. In immediate mode use NULL and 0 for
+     * the expiration buffer and size.
      */
     uint16_t expired_queue_size;
 } stim_group_config_t;
@@ -229,12 +218,13 @@ typedef struct {
 /**
  * @brief Increment the group timebase by one tick.
  *
- * Call this periodically, typically from a SysTick interrupt handler, to drive
- * every timer of the group.
+ * Call once per fixed tick for each group. Only stim_poll() processes
+ * commands and expirations. If an interrupt advances the timebase, provide
+ * suitable critical sections in the port header before enabling it.
  *
- * @param group Group the timers belong to; must not be NULL.
+ * @param group Initialized timer group.
  *
- * @return 0 on success; -1 if group is NULL.
+ * @return 0 on success, -1 if group is NULL.
  */
 int stim_timebase_inc(stim_group_t *group);
 /**
@@ -243,134 +233,130 @@ int stim_timebase_inc(stim_group_t *group);
  * Clears the timer state, stores the period and the user data, and leaves the
  * timer in the stopped state.
  *
- * @param timer Timer object; must not be NULL.
- * @param period_ticks Timer period in ticks; must be in the range
- *                     [1, STIM_MAX_PERIOD_TICKS].
- * @param user_data User data, available to the callback as timer->user_data;
- *                  may be NULL.
+ * @param timer Timer to initialize in place.
+ * @param period_ticks Period in [1, STIM_MAX_PERIOD_TICKS].
+ * @param user_data Optional pointer available as timer->user_data.
  *
- * @return 0 on success; -1 if timer is NULL or period_ticks is out of range.
+ * @return 0 on success, -1 if timer is NULL or period_ticks is out of range.
  *
- * @note The timer must not be linked in a group's timer list when this function
- *       is called, so stop it with stim_stop_timer() and let stim_poll()
- *       process the stop command first.
+ * @note Before reinitializing or freeing a timer, prevent new commands,
+ *       ensure stim_poll() has applied any required stop, and drain pending
+ *       references in both queues. Wait for outstanding callbacks to finish.
+ *       Keep user_data valid for as long as callbacks use it.
  */
 int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
 /**
  * @brief Initialize a group.
  *
- * Copies the configuration into the group and empties its command queue, its
- * expired-event queue and its timer list.
+ * Reset the timebase, queues and list head. Reinitialization does not unlink
+ * running timers. Stop them and finish pending work before reusing a group.
  *
- * @param group Group object; must not be NULL.
- * @param config Group configuration; must not be NULL and is only read.
+ * @param group Timer group to initialize in place.
+ * @param config Settings to read and copy into the group.
  *
- * @return 0 on success; -1 if group or config is NULL, or a queue buffer or
- *         queue size is invalid.
+ * @return 0 on success, -1 if group or config is NULL, a required buffer is
+ *         NULL or its configured length is invalid.
  *
  * @note config->command_buffer must not be NULL, and
  *       config->command_queue_size must be a power of two between
  *       STIM_MIN_QUEUE_SIZE and STIM_MAX_QUEUE_SIZE.
  * @note config->expired_buffer and config->expired_queue_size follow the same
- *       rule and are required in STIM_CALLBACK_MODE_DEFERRED mode.
- * @note The queue buffers are referenced, not copied, so both must stay valid
- *       for the lifetime of the group.
+ *       rule in deferred mode even when expired_cb is NULL. Initialization
+ *       reads both fields in immediate mode too.
+ * @note The mode is not validated. An unknown value suppresses callbacks
+ *       but expirations are still counted.
  */
 int stim_init_group(stim_group_t *group, stim_group_config_t *config);
 /**
- * @brief Start a timer.
+ * @brief Queue a request to start a periodic timer.
  *
- * Posts a start command to the group's command queue; the timer is started when
- * stim_poll() processes that command.
+ * When stim_poll() applies the command to a stopped timer, the first deadline
+ * is that poll's time snapshot plus the period. If the timer is already
+ * running at that point, its deadline stays unchanged.
  *
- * @param timer Timer object; must have been initialized with stim_init_timer()
- *              and must belong to group.
- * @param group Group the timer belongs to; must not be NULL.
- * @return 0 on success, non-zero if the command queue is full; -1 if timer or
- *         group is NULL.
+ * @param timer Timer initialized with stim_init_timer().
+ * @param group Initialized group that will schedule this timer.
+ * @return 0 if queued, 1 if the command queue is full, -1 if either pointer
+ *         is NULL.
  *
- * @note Starting a timer that is already running has no effect.
- * @note A timer may be used with one group at a time.
+ * @note Group ownership is not checked. Use the same group for all commands
+ *       until the timer is stopped and all pending references have cleared.
  */
 int stim_start_timer(stim_t *timer, stim_group_t *group);
 /**
- * @brief Stop a timer.
+ * @brief Queue a request to stop a timer.
  *
- * Posts a stop command to the group's command queue; the timer is stopped when
- * stim_poll() processes that command.
+ * stim_poll() applies the stop before checking deadlines, skipping any
+ * unprocessed expirations. A stop applied to a stopped timer has no effect.
+ * Previously queued expiration messages remain available to stim_dispatch().
  *
- * @param timer Timer object; must be the timer that was started with group.
- * @param group Group the timer belongs to; must not be NULL.
- * @return 0 on success, non-zero if the command queue is full; -1 if timer or
- *         group is NULL.
- *
- * @note This operation is asynchronous: it takes effect only once stim_poll()
- *       has run.
- * @note Stopping a timer that is not running has no effect.
+ * @param timer Initialized timer to stop.
+ * @param group Same group used to start the timer.
+ * @return 0 if queued, 1 if the command queue is full, -1 if either pointer
+ *         is NULL.
  */
 int stim_stop_timer(stim_t *timer, stim_group_t *group);
 /**
  * @brief Process pending commands and check timer expiration.
  *
- * Applies every queued start/stop command, then handles each timer whose
- * expiration has been reached: the timer is rescheduled by adding its period,
- * its event count is incremented, and either the expiration callback is invoked
- * right away (STIM_CALLBACK_MODE_IMMEDIATE) or an expiration event is queued
- * for stim_dispatch() (STIM_CALLBACK_MODE_DEFERRED). A timer that is behind by
- * several periods produces one event per elapsed period.
+ * Read the timebase once, apply commands in FIFO order, then process deadlines
+ * due at that snapshot. Advance each deadline by one period and increment the
+ * count before notifying the application. A late poll can process several
+ * expirations of the same timer. Commands from an immediate callback wait
+ * until a later poll and cannot interrupt this catch-up loop.
  *
- * @param group Group the timers belong to; must not be NULL.
- * @return Number of expiration events dropped because the expired-event queue
- *         was full; always 0 in immediate mode. -1 if group is NULL.
+ * With a non-NULL expired_cb, invoke it immediately or enqueue the timer
+ * pointer for stim_dispatch(). If the queue is full, drop the new notification
+ * and keep the updated count. With a NULL callback, only count expirations.
  *
- * @note For a given group, only one execution context may call this function at
- *       a time, and it must not be called from a callback.
- * @note Different groups are independent of each other and may be polled from
- *       different execution contexts.
- * @note The interval between two calls must not exceed STIM_MAX_PERIOD_TICKS
- *       ticks so that the overflow-safe tick comparison remains valid.
+ * @param group Initialized timer group.
+ * @return -1 if group is NULL. Otherwise the number of notifications dropped
+ *         by this call, always 0 in immediate mode or without a callback.
+ *
+ * @note Use one poller per group. Do not call stim_poll() from a callback.
+ * @note Poll within STIM_MAX_PERIOD_TICKS while timers run. Poll often
+ *       enough to keep the total drops per call within the int range.
  */
 int stim_poll(stim_group_t *group);
 /**
  * @brief Process expiration events and run the expiration callback.
  *
- * Drains at most max_event_count events from the group's expired-event queue.
- * Only applicable to STIM_CALLBACK_MODE_DEFERRED.
+ * In deferred mode, deliver queued notifications in FIFO order. Each callback
+ * sees the live timer, which may have expired again or stopped since enqueue.
  *
- * @param max_event_count Maximum number of events processed by this call.
- * @param group Group the timers belong to; must not be NULL.
+ * @param max_event_count Notification limit for this call. Zero does no work.
+ * @param group Initialized timer group.
  *
- * @return 0 on success; -1 if group is NULL.
+ * @return -1 if group is NULL, otherwise 0 regardless of callbacks delivered.
  *
- * @note For a given group, only one execution context may call this function at
- *       a time: it is the single-consumer side of the group's expired-event
- *       queue, while stim_poll() is the producer.
- * @note Different groups are independent of each other and may be dispatched
- *       from different execution contexts.
+ * @note Use one non-reentrant dispatcher per group. If polling and dispatch
+ *       can overlap, see the requirements in simpletimer_port.h.
  */
 int stim_dispatch(uint8_t max_event_count, stim_group_t *group);
 /**
  * @brief Set the timer event count.
  *
- * The write is protected by the lock abstraction, so this function may be
- * called from any execution context.
+ * The port lock protects this write only. A separate get followed by a set
+ * can lose intervening increments. Setting the count leaves queued callbacks
+ * and deadlines unchanged.
  *
- * @param timer Timer object; must not be NULL.
- * @param event_count New event count; pass 0 to reset the counter.
+ * @param timer Initialized timer.
+ * @param event_count New event count. Pass 0 to reset the counter.
  *
- * @return 0 on success; -1 if timer is NULL.
+ * @return 0 on success, -1 if timer is NULL.
  *
- * @note The count is a uint16_t and wraps around after 65535 expirations.
+ * @note Incrementing 65535 wraps the uint16_t counter to 0.
  */
 int stim_set_event_count(stim_t *timer, uint16_t event_count);
 /**
  * @brief Get the timer event count.
  *
- * The read is protected by the lock abstraction, so this function may be called
- * from any execution context.
+ * Read the current count under the port lock without clearing it. To access
+ * the count concurrently, the lock must work in all participating contexts.
  *
- * @param timer Timer object; must not be NULL.
- * @return Current event count, in the range 0 to 65535; -1 if timer is NULL.
+ * @param timer Initialized timer.
+ * @return -1 if timer is NULL, otherwise the uint16_t count converted to int.
+ *         Representing the entire range requires INT_MAX >= 65535.
  */
 int stim_get_event_count(const stim_t *timer);
 

@@ -14,214 +14,35 @@
 
 ## 特性
 
-* 分组式管理，组内定时器共享时基、回调与队列
-* 有序双向链表调度，最早到期的定时器位于表头
-* 到期检查为 O(1)，tick 比较溢出安全
-* 定时器落后时按已过周期补齐到期事件
-* 启动与停止通过命令队列异步完成，可在中断、任务或主循环中调用
-* 支持立即回调与延迟回调
-* 每个定时器带到期计数，可原子读写
-* 到期事件队列缓冲区由用户提供，队列满时丢弃的事件会被计数并返回
-* 到期回调可以省略，此时仅统计到期次数
-* 无动态内存分配，不依赖操作系统，C99
-* 平台相关的临界区与顺序屏障由钩子层隔离
-
-## 移植
-
-移植 SimpleTimer 时，在 `simpletimer_port.h` 中实现下列四个钩子即可；该文件属于应用，升级库时保留自己的版本
-
-### 平台钩子
-
-| 钩子 | 作用 |
-| ---- | ---- |
-| `int stim_lock(void)` | 进入临界区，保护共享状态（时基、到期计数、队列生产者侧），返回进入前的状态 |
-| `void stim_unlock(int state)` | 退出临界区，恢复 `stim_lock()` 返回的状态 |
-| `STIM_ACQUIRE()` | 读取队列索引后、访问该索引发布的表项前的顺序屏障 |
-| `STIM_RELEASE()` | 写入发布表项的队列索引前的顺序屏障 |
-
-### 默认实现
-
-库内钩子默认全为空操作：顺序屏障在单核上足够，锁仅在每组只由一个执行上下文使用时足够。时基、队列索引与到期计数都不超过 32 位且自然对齐，访问不会被撕裂。
-
-### 示例：裸机
-
-时基通常由 SysTick 或定时器中断递增，主循环负责轮询，因此锁需要保存并恢复中断屏蔽状态；单核无需顺序屏障。
-
-```c
-/* simpletimer_port.h */
-#include "cmsis_compiler.h"
-
-static inline int stim_lock(void) {
-    int state = __get_PRIMASK();
-    __disable_irq();
-    return state;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    __set_PRIMASK(stim_lock_state);
-}
-```
-
-### 示例：RTOS
-
-钩子既在任务中执行，也在中断中执行：`stim_timebase_inc()` 通常在 SysTick 中执行，`stim_poll()` / `stim_dispatch()` 在任务中执行，`stim_start_timer()` / `stim_stop_timer()` 两者皆可。用 `xPortIsInsideInterrupt()`（Cortex-M 端口提供）选择对应的 FreeRTOS 临界区：
-
-```c
-/* simpletimer_port.h */
-#include "FreeRTOS.h"
-#include "task.h"
-
-static inline int stim_lock(void) {
-    if (xPortIsInsideInterrupt()) {
-        return (int)taskENTER_CRITICAL_FROM_ISR();
-    }
-    taskENTER_CRITICAL();
-    return 0;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    if (xPortIsInsideInterrupt()) {
-        taskEXIT_CRITICAL_FROM_ISR((UBaseType_t)stim_lock_state);
-    } else {
-        taskEXIT_CRITICAL();
-    }
-}
-```
-
-`taskENTER_CRITICAL_FROM_ISR()` 要求中断优先级数值不小于 `configMAX_SYSCALL_INTERRUPT_PRIORITY`，SysTick 通常满足。若时基也由任务递增且所有钩子都在任务中执行，可改用 `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()`。互斥锁不能在中断中使用。
-
-定时器应在 `vTaskStartScheduler()` 之后启动；提前启动时，Cortex-M 上的任务级临界区会让中断一直保持屏蔽，直到调度器启动。
-
-单核无需顺序屏障，保持库内默认的 `STIM_ACQUIRE()` / `STIM_RELEASE()` 即可。
-
-### 示例：多核
-
-锁必须由所有核共享，队列需要真正的顺序屏障：`volatile` 不保证顺序，一个核可能先看到索引、后看到表项。取自旋锁前先屏蔽本地中断，否则中断抢占持锁者会死锁。
-
-```c
-/* simpletimer_port.h */
-#include "cmsis_compiler.h"
-
-/* stim_spinlock 由 SoC 支持代码只定义一次；spin_lock() / spin_unlock() 由 SoC 提供 */
-static inline int stim_lock(void) {
-    int state = __get_PRIMASK();
-    __disable_irq();
-    spin_lock(&stim_spinlock);
-    return state;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    spin_unlock(&stim_spinlock);
-    __set_PRIMASK(stim_lock_state);
-}
-
-#define STIM_ACQUIRE() __DMB()
-#define STIM_RELEASE() __DMB()
-```
-
-`simpletimer_port.h` 每个编译单元展开一次，因此 `stim_spinlock` 必须在全程序只定义一次（SoC 代码或某个 `.c` 文件），头文件里只做 `extern` 声明；每个编译单元一把锁不会互斥。
-
-钩子不会嵌套，非递归自旋锁即可；自旋锁本身需具备 acquire/release 语义，临界区要短。`STIM_ACQUIRE()` / `STIM_RELEASE()` 只保证队列交接的顺序，不能替代锁。缓存不一致时屏障不够：共享数据要放在非缓存内存，或显式维护缓存。
-
-### 注意事项
-
-* 钩子实现需保持无状态：`static inline` 定义对每个编译单元私有，函数内静态变量会变成每个编译单元一份，而不是整个程序一份；若实现允许嵌套，解锁需恢复最外层状态
-* `stim_timebase_inc()`、`stim_start_timer()`、`stim_stop_timer()`、`stim_set_event_count()`、`stim_get_event_count()` 与 `stim_poll()` 都会取锁，锁同时串行化命令队列的多个生产者；每个队列的单消费者侧不加锁更新读索引，依赖 `STIM_ACQUIRE()` / `STIM_RELEASE()` 屏障
+* 同组周期定时器共享时基、到期回调和队列
+* 用有序双向链表管理运行中的定时器，检查最早到期时间只需 O(1)
+* 在规定的周期和轮询间隔内支持时基回绕
+* 通过命令队列异步启动和停止定时器
+* 轮询延迟时按已过周期逐次补算到期次数
+* 支持立即回调、延迟回调或仅计数，每个定时器独立维护到期计数
+* 队列缓冲区由应用提供，轮询时返回因队满丢弃的到期通知数
+* 使用 C99，无需操作系统或动态分配内存
 
 ## 使用方法
 
-### 1. 定义对象与回调
+### 快速上手
+
+将 [simpletimer.c](simpletimer.c) 加入构建，包含 [simpletimer.h](simpletimer.h)。下面的主循环使用 1 ms 时基，每 500 个 tick 到期一次。应用提供 `wait_for_1ms_tick()` 等待下一个固定节拍，提供 `led_toggle()` 翻转 LED。所有操作串行执行，可使用默认移植钩子。
 
 ```c
 #include "simpletimer.h"
-
-#define LED_TICKS 500 /* 时基为 1ms 时即 500ms */
-
-static stim_t led_timer;
-static stim_group_t group;
-static stim_message_t command_buffer[16]; /* 启动/停止命令 */
-static stim_message_t expired_buffer[16]; /* 到期事件，延迟模式使用 */
-
-extern void led_toggle(void); /* 应用自己的 GPIO 翻转 */
-
-/* 每隔 LED_TICKS 翻转一次 LED */
-static void led_expired_cb(stim_t *timer) {
-    (void)timer;
-    led_toggle();
-}
-```
-
-回调参数即为到期的定时器；有多个定时器时，可通过指针比较或 `stim_init_timer()` 存入的 `timer->user_data` 区分
-
-### 2. 初始化分组与定时器
-
-```c
-stim_group_config_t config = {
-    .expired_cb = led_expired_cb,
-    .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
-    .command_buffer = command_buffer,
-    .command_queue_size = 16,
-    .expired_buffer = expired_buffer,
-    .expired_queue_size = 16,
-};
-stim_init_group(&group, &config);
-
-stim_init_timer(&led_timer, LED_TICKS, 0);
-
-(void)stim_start_timer(&led_timer, &group); /* 非 0 表示命令队列已满或参数非法 */
-```
-
-* `command_buffer` / `command_queue_size` 为必需项；`expired_buffer` / `expired_queue_size` 仅在 `STIM_CALLBACK_MODE_DEFERRED` 模式下需要
-* 队列长度必须为 2 的幂且位于 `[STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE]` 之间，到期事件队列仅在延迟模式下校验；每个环形队列会空出一个槽位，因此 16 个元素最多缓存 15 条命令或事件
-* `expired_cb` 可以传空指针（`0`），此时仅统计到期次数
-* 两个缓冲区均为引用而非拷贝，其生命周期必须覆盖整个分组
-* `stim_tick_t` 是时基、周期与到期时间的无符号 tick 类型（默认 `uint32_t`），`STIM_MAX_PERIOD_TICKS` 由它派生，`stim_tick_diff_t` 必须是同宽度的有符号类型
-* 周期必须位于 `[1, STIM_MAX_PERIOD_TICKS]` 之间；`stim_init_timer()` 会清零定时器状态，周期与用户数据在此传入
-* 启动与停止均为异步操作：仅向命令队列投递命令，真正的启动或停止发生在 `stim_poll()` 处理该命令时
-* 运行中的定时器不可拷贝或移动，因为分组持有其内嵌节点的指针；也不可对仍挂载在分组链表中的定时器调用 `stim_init_timer()`
-* 各函数都会校验参数，非法参数返回 -1；成功时返回 0，但 `stim_poll()` 返回丢弃的事件数、`stim_get_event_count()` 返回当前计数。`stim_start_timer()` / `stim_stop_timer()` 在命令队列已满时还会返回非 0
-
-`stim_tick_t` 与 `stim_tick_diff_t` 是仅有的宽度相关类型：需要调整时基范围时，将两者一起修改并保持宽度一致
-
-### 3. 更新时基、轮询与分发
-
-```c
-/* 由 1ms 的 SysTick 中断调用 */
-void systick_handler(void) {
-    (void)stim_timebase_inc(&group);
-}
-
-for (;;) {
-    (void)stim_poll(&group);        /* 处理命令并检查到期 */
-    (void)stim_dispatch(8, &group); /* 执行 led_expired_cb（延迟模式） */
-}
-```
-
-每个分组都必须以固定频率调用 `stim_timebase_inc()`，时基的一个 tick 即所有周期的分辨率。`stim_poll()` 在立即模式（`STIM_CALLBACK_MODE_IMMEDIATE`）下直接执行到期回调，在延迟模式（`STIM_CALLBACK_MODE_DEFERRED`）下将到期事件入队，其返回值为因到期事件队列已满而丢弃的事件数，`group` 为 NULL 时返回 -1。回调应保持简短：立即模式在 `stim_poll()` 中执行，延迟模式在 `stim_dispatch()` 中执行。同一分组中，`stim_poll()` 与 `stim_dispatch()` 各自只接受一个执行上下文，且不可在回调中调用 `stim_poll()`，两次调用的间隔不得超过 `STIM_MAX_PERIOD_TICKS` 个 tick
-
-### 4. 完整示例
-
-```c
-#include "simpletimer.h"
-
-#define LED_TICKS 500 /* 时基为 1ms 时即 500ms */
 
 static stim_t led_timer;
 static stim_group_t group;
 static stim_message_t command_buffer[16];
 static stim_message_t expired_buffer[16];
 
-extern void led_toggle(void); /* 应用自己的 GPIO 翻转 */
+extern void wait_for_1ms_tick(void);
+extern void led_toggle(void);
 
-/* 每隔 LED_TICKS 翻转一次 LED */
 static void led_expired_cb(stim_t *timer) {
     (void)timer;
     led_toggle();
-}
-
-/* 由 1ms 的 SysTick 中断调用 */
-void systick_handler(void) {
-    (void)stim_timebase_inc(&group);
 }
 
 int main(void) {
@@ -229,21 +50,158 @@ int main(void) {
         .expired_cb = led_expired_cb,
         .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
         .command_buffer = command_buffer,
-        .command_queue_size = 16,
+        .command_queue_size = sizeof command_buffer / sizeof command_buffer[0],
         .expired_buffer = expired_buffer,
-        .expired_queue_size = 16,
+        .expired_queue_size = sizeof expired_buffer / sizeof expired_buffer[0],
     };
+
     if (stim_init_group(&group, &config) != 0)
         return -1;
-
-    if (stim_init_timer(&led_timer, LED_TICKS, 0) != 0)
+    if (stim_init_timer(&led_timer, 500, 0) != 0)
+        return -1;
+    if (stim_start_timer(&led_timer, &group) != 0)
+        return -1;
+    if (stim_poll(&group) != 0)
         return -1;
 
-    (void)stim_start_timer(&led_timer, &group);
-
     for (;;) {
-        (void)stim_poll(&group);
-        (void)stim_dispatch(8, &group);
+        wait_for_1ms_tick();
+        stim_timebase_inc(&group);
+        if (stim_poll(&group) != 0)
+            return -1;
+        stim_dispatch(8, &group);
     }
 }
 ```
+
+第一次 `stim_poll()` 让启动命令立即在时基 0 生效。之后每个节拍先推进时基，再轮询，最后最多分发 8 条通知。LED 在分发时翻转，若通知积压，可能连续翻转多次。示例将命令或通知丢失视为错误。
+
+### 启停何时生效
+
+`stim_timebase_inc()` 只将指定组的时基加 1。`stim_start_timer()` 和 `stim_stop_timer()` 只投递命令。**每次 `stim_poll()` 读取一次时基，按入队顺序处理命令，再检查到期时间。** 整轮使用同一个时基值。
+
+以周期为 3 个 tick 的定时器为例。假设已设置延迟回调，队列空间充足，期间尚未调用 `stim_dispatch()`。
+
+| 时基 | 操作 | 结果 |
+| ---: | --- | --- |
+| 4 | 调用 `stim_start_timer()` | 命令入队，定时器尚未启动 |
+| 10 | 调用 `stim_poll()` | 启动生效，首次到期时间为 13 |
+| 20 | 再次调用 `stim_poll()` | 补算 13、16、19 三次到期，下一次为 22 |
+| 21 | 提交停止命令并调用 `stim_poll()` | 定时器停止，已入队的三条通知仍可分发 |
+
+* **重复启停**按命令处理时的状态判断。运行中再启动不会重置到期时间，已停止时再停止也无影响。要从本轮重新计时，可依次投递停止和启动命令，并检查两次入队结果。
+* **停止与补算**取决于命令在哪轮被处理。如果在上表时基 20 的轮询前就投递了停止命令，这轮会跳过三次尚未处理的到期。如果改用立即模式，在第一次回调中提交停止命令，命令要到下次轮询才生效，本轮仍会处理余下两次到期。
+* **轮询开销**随补算次数增加。每次到期都在上一次计划到期时间的基础上加一个周期。轮询延迟时会逐周期补算，应保持回调简短，并确保单次轮询丢弃的通知总数不超过 `INT_MAX`。运行中的定时器按到期时间排在双向链表中，检查表头为 O(1)，插入或重新排序最坏为 O(n)。
+
+`period_ticks` 的有效范围为 1 到 `STIM_MAX_PERIOD_TICKS`。运行期间相邻两次轮询的时基差也应不超过该上限，才能在时基回绕时正确比较到期时间。使用默认的 `uint32_t` 时基时，最大周期为 2,147,483,647 个 tick。调整 `stim_tick_t` 位宽时，`stim_tick_diff_t` 必须为同宽的有符号类型，并确认目标编译器能将回绕后的差值转换成预期的有符号值。
+
+### 回调、计数与队列
+
+| 模式 | 到期处理 | 必需的队列 |
+| --- | --- | --- |
+| `STIM_CALLBACK_MODE_IMMEDIATE` | 在 `stim_poll()` 内调用 `expired_cb` | 命令队列 |
+| `STIM_CALLBACK_MODE_DEFERRED` | 将定时器指针入队，由 `stim_dispatch()` 按顺序调用 `expired_cb` | 命令队列和到期队列 |
+
+将 `expired_cb` 设为 `NULL` 可只计数，不投递通知。此时选立即模式可省去到期队列。**延迟模式始终要求有效的到期队列**，即使回调为空。
+
+* 用指定初始化器填写 `stim_group_config_t`，确保未使用的字段也已初始化。立即模式下 `expired_buffer` 和 `expired_queue_size` 可设为 `NULL` 和 0。`callback_mode` 的零值为延迟模式。初始化不校验枚举值，未定义的模式只计数，不触发回调。
+* 每个队列使用独立的 `stim_message_t` 数组，长度为 2 到 256 之间的 2 的幂。环形队列保留一个空位，16 个元素最多存 15 条消息。命令队列满时新命令未入队，到期队列满时丢弃新通知。
+* `stim_poll()` 每处理一次到期就先增加该定时器的 `event_count`，即使没有回调或通知丢失也会计数。计数从 65535 再加 1 回到 0，启停不会清零。设置计数不会改变到期时间或队列。读写接口分别使用移植锁，先读再清零两次调用之间可能发生新的到期。
+
+### 返回值速查
+
+| 接口 | 返回值 |
+| --- | --- |
+| `stim_init_group` | 成功返回 0。组或配置为空、必需的缓冲区为空或其长度无效时返回 -1 |
+| `stim_init_timer` | 成功返回 0。定时器为空或周期越界时返回 -1，`user_data` 可为空 |
+| `stim_start_timer`、`stim_stop_timer` | 0 表示命令已入队，1 表示队满未入队，-1 表示定时器或组为空 |
+| `stim_poll` | 返回本轮丢弃的到期通知数，立即模式或无回调时为 0。组为空返回 -1 |
+| `stim_dispatch` | 最多处理 `max_event_count` 条通知，传 0 不处理。组为空返回 -1，其余情况返回 0 |
+| `stim_timebase_inc`、`stim_set_event_count` | 成功返回 0，组或定时器指针为空返回 -1 |
+| `stim_get_event_count` | 定时器为空返回 -1，否则返回转换为 `int` 的当前计数。完整表示 0 到 65535 需要 `INT_MAX >= 65535` |
+
+### 对象何时可以复用
+
+初始化时，`stim_t` 的链表节点和 `stim_group_t` 的链表头都会指向自身。即使定时器已停止或分组为空，也要保持对象地址不变。配置对象在初始化后即可销毁，队列缓冲区需在分组使用期间保持有效。库不检查定时器归属，同一定时器一次只能用于一个组。
+
+延迟通知只保存定时器指针。回调收到的是当前对象，届时它可能已停止或再次到期。可通过指针或 `timer->user_data` 区分多个定时器。
+
+释放、重新初始化或换组前，先阻止新的命令，确认需要的停止命令成功入队并已由 `stim_poll()` 处理，再分发所有仍引用该定时器的通知，等待相关回调结束。`user_data` 指向的数据也要保留到最后一次使用结束。重新初始化分组前应先停止组内定时器，重置组头不会逐个解除链表链接。
+
+## 移植
+
+### 并发要求
+
+每组只允许一个轮询者和一个分发者，各自不可重入。不要在回调中调用 `stim_poll()`。
+
+若改由中断推进时基，即使队列仅在主循环中使用，中断和轮询仍会访问同一时基。先实现中断可用的临界区或由应用串行化这些访问，完成初始化后再启用中断。主循环移除对应的 `stim_timebase_inc()` 调用，保留轮询与分发。
+
+### 平台钩子
+
+[simpletimer_port.h](simpletimer_port.h) 的钩子默认均为空操作。可在编译库和应用时传入 `-DSTIM_PORT_HEADER='"my_port.h"'` 选用自己的头文件。
+
+移植头文件需定义锁状态类型 `stim_lock_state_t`，默认为 `int`。库将 `stim_lock()` 的返回值原样传给配对的 `stim_unlock()`。自定义移植可直接使用平台保存中断状态的原生类型。若旧版移植使用 `int`，只需在自定义头文件中补上 `typedef int stim_lock_state_t;`。
+
+| 钩子 | 职责 |
+| --- | --- |
+| `stim_lock()`、`stim_unlock(state)` | 保护时基、到期计数与两个队列的写入端，串行化多个命令生产者。解锁时恢复本次加锁前的状态 |
+| `STIM_ACQUIRE()` | 读写双方检查对端索引后，再访问槽位 |
+| `STIM_RELEASE()` | 生产者写完消息再发布写索引，消费者复制完消息再推进读索引以归还槽位 |
+
+队列读取端不取锁。若生产者和消费者能并发执行，即使在单核上，也需确认索引读写的原子性、编译器与硬件的访问顺序和共享数据的可见性。仅靠 `volatile` 无法保证线程同步。无法满足这些条件时，由应用串行执行相关操作。
+
+### Cortex-M 裸机示例
+
+以下示例假设单核、参与的中断都受 PRIMASK 屏蔽，且平台保证索引访问的原子性，CMSIS 的 `__DMB()` 能提供所需的访问顺序。
+
+```c
+#include <stdint.h>
+#include "cmsis_compiler.h"
+
+typedef uint32_t stim_lock_state_t;
+
+static inline stim_lock_state_t stim_lock(void) {
+    stim_lock_state_t state = __get_PRIMASK();
+    __disable_irq();
+    return state;
+}
+
+static inline void stim_unlock(stim_lock_state_t state) {
+    __set_PRIMASK(state);
+}
+
+#define STIM_ACQUIRE() __DMB()
+#define STIM_RELEASE() __DMB()
+```
+
+### FreeRTOS 示例
+
+若端口提供以下接口，且所有参与的中断都允许调用相应的 FreeRTOS API，可用下面的类型和函数替换裸机示例中的锁状态类型和锁函数。队列屏障仍需按平台配置。
+
+```c
+#include "FreeRTOS.h"
+#include "task.h"
+
+typedef UBaseType_t stim_lock_state_t;
+
+static inline stim_lock_state_t stim_lock(void) {
+    if (xPortIsInsideInterrupt())
+        return taskENTER_CRITICAL_FROM_ISR();
+    taskENTER_CRITICAL();
+    return 0;
+}
+
+static inline void stim_unlock(stim_lock_state_t state) {
+    if (xPortIsInsideInterrupt()) {
+        taskEXIT_CRITICAL_FROM_ISR(state);
+    } else {
+        taskEXIT_CRITICAL();
+    }
+}
+```
+
+请核对端口的中断优先级限制和调度器启动前的临界区行为。仅任务调用时可使用任务级临界区。中断中不能使用任务互斥锁。
+
+### 多核平台
+
+所有访问同一状态的核必须共享同一把锁。若中断也会取自旋锁，应在取锁前屏蔽相关本地中断，释放锁后恢复原状态，避免中断抢占持锁者后等待同一把锁。共享锁只定义一次，避免在头文件的 `static inline` 函数内为每个编译单元创建独立副本。缓存不一致时还需使用非缓存共享内存或显式维护缓存。

@@ -14,215 +14,35 @@
 
 ## Features
 
-* Group-based management: the timers of a group share the timebase, the callback and the queues
-* Ordered intrusive doubly-linked list scheduler; the timer that expires first is at the head
-* O(1) expiration check and overflow-safe tick comparison
-* Catch-up: a timer that is behind reports one expiration per elapsed period
-* Start and stop carried out asynchronously through a command queue, callable from an interrupt handler, a task or the main loop
-* Immediate and deferred callbacks
-* A per-timer expiration count, readable and writable atomically
-* Expiration event queue buffer provided by the application; dropped events are counted and reported
-* The expiration callback may be omitted, in which case expirations are only counted
-* No dynamic memory allocation, no OS dependency, C99
-* The platform-specific critical section and ordering barriers are isolated behind porting hooks
-
-## Porting
-
-Porting SimpleTimer means implementing the four hooks in `simpletimer_port.h`; that file belongs to the application, so keep your own version across updates.
-
-### Hooks
-
-| Hook | Role |
-| ---- | ---- |
-| `int stim_lock(void)` | Enters the critical section around the shared state (timebase, event count, queue producer side); returns the previous state |
-| `void stim_unlock(int state)` | Leaves the critical section and restores the state from `stim_lock()` |
-| `STIM_ACQUIRE()` | Ordering barrier after a queue index load, before the entry it publishes is accessed |
-| `STIM_RELEASE()` | Ordering barrier before the queue index that publishes an entry is stored |
-
-### Default implementation
-
-The shipped hooks are no-ops: the ordering barriers are sufficient on a single core, while the lock is sufficient only while a group is used by one execution context. The timebase, queue indices and event count are at most 32 bits and naturally aligned, so no access can tear.
-
-### Example: bare metal
-
-The timebase is normally incremented from a SysTick or timer ISR while the main loop polls, so the lock must save and restore the interrupt mask; a single core needs no ordering barrier.
-
-```c
-/* simpletimer_port.h */
-#include "cmsis_compiler.h"
-
-static inline int stim_lock(void) {
-    int state = __get_PRIMASK();
-    __disable_irq();
-    return state;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    __set_PRIMASK(stim_lock_state);
-}
-```
-
-### Example: RTOS
-
-The hooks run in both contexts: `stim_timebase_inc()` normally runs in SysTick, `stim_poll()` / `stim_dispatch()` in tasks, and `stim_start_timer()` / `stim_stop_timer()` in either. Select the FreeRTOS critical section with `xPortIsInsideInterrupt()` (Cortex-M ports):
-
-```c
-/* simpletimer_port.h */
-#include "FreeRTOS.h"
-#include "task.h"
-
-static inline int stim_lock(void) {
-    if (xPortIsInsideInterrupt()) {
-        return (int)taskENTER_CRITICAL_FROM_ISR();
-    }
-    taskENTER_CRITICAL();
-    return 0;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    if (xPortIsInsideInterrupt()) {
-        taskEXIT_CRITICAL_FROM_ISR((UBaseType_t)stim_lock_state);
-    } else {
-        taskEXIT_CRITICAL();
-    }
-}
-```
-
-`taskENTER_CRITICAL_FROM_ISR()` requires an ISR priority at or below `configMAX_SYSCALL_INTERRUPT_PRIORITY` (numerically greater than or equal to it on Cortex-M); SysTick normally qualifies. If the timebase runs in a task and every hook call is in a task, use `taskENTER_CRITICAL()` / `taskEXIT_CRITICAL()`. A mutex is not ISR-safe.
-
-Start timers after `vTaskStartScheduler()`: a task-context critical section entered before the scheduler starts leaves interrupts masked on Cortex-M until it starts.
-
-A single core needs no ordering barrier, so keep the shipped `STIM_ACQUIRE()` / `STIM_RELEASE()`.
-
-### Example: multi-core
-
-One lock must be shared by every core, and the queue needs real ordering barriers: `volatile` alone gives no ordering, so a core could see the index before the entry. Mask local interrupts before taking the spinlock; otherwise an ISR that preempts the holder deadlocks.
-
-```c
-/* simpletimer_port.h */
-#include "cmsis_compiler.h"
-
-/* stim_spinlock is defined once by the SoC support code;
-   spin_lock() / spin_unlock() come from the SoC */
-static inline int stim_lock(void) {
-    int state = __get_PRIMASK();
-    __disable_irq();
-    spin_lock(&stim_spinlock);
-    return state;
-}
-
-static inline void stim_unlock(int stim_lock_state) {
-    spin_unlock(&stim_spinlock);
-    __set_PRIMASK(stim_lock_state);
-}
-
-#define STIM_ACQUIRE() __DMB()
-#define STIM_RELEASE() __DMB()
-```
-
-The port header is expanded once per translation unit, so define `stim_spinlock` exactly once for the whole program (SoC code or one `.c` file) and only declare it `extern` here; per-TU copies do not exclude each other.
-
-The hooks never nest, so a non-recursive spinlock is enough. It must provide acquire/release semantics, and the critical section must stay short. `STIM_ACQUIRE()` / `STIM_RELEASE()` order the queue handoff only; they do not replace the lock. With non-coherent caches, barriers are not enough: use non-cacheable memory or explicit cache maintenance.
-
-### Notes
-
-* Keep the hooks stateless: a `static inline` definition is private per translation unit, so a function-local static would exist once per TU, not once per program; if nesting is supported, unlock must restore the outermost state
-* The lock is taken by `stim_timebase_inc()`, `stim_start_timer()`, `stim_stop_timer()`, `stim_set_event_count()`, `stim_get_event_count()` and `stim_poll()`; it also serializes command producers. Each queue's single consumer updates its read index lock-free, using `STIM_ACQUIRE()` / `STIM_RELEASE()`
+* Periodic timers sharing a timebase, expiration callback and queues within each group
+* An ordered doubly linked list with an O(1) check for the earliest deadline
+* Timebase wraparound support within the documented period and polling limits
+* Asynchronous start and stop through a command queue
+* One expiration per elapsed period when polling falls behind
+* Immediate callbacks, deferred callbacks or counting only, with a separate count per timer
+* Application-provided queue buffers, with each poll reporting notifications dropped due to a full queue
+* C99 with no OS dependency or dynamic allocation
 
 ## Usage
 
-### 1. Define the objects and the callback
+### Quick start
+
+Compile [simpletimer.c](simpletimer.c) and include [simpletimer.h](simpletimer.h). This loop uses a 1 ms timebase and a period of 500 ticks. The application supplies `wait_for_1ms_tick()` to wait for the next fixed tick and `led_toggle()` to toggle the LED. All calls run serially, so the default port hooks suffice.
 
 ```c
 #include "simpletimer.h"
-
-#define LED_TICKS 500 /* 500 ms with a 1 ms timebase */
-
-static stim_t led_timer;
-static stim_group_t group;
-static stim_message_t command_buffer[16]; /* start/stop commands */
-static stim_message_t expired_buffer[16]; /* expiration events, deferred mode */
-
-extern void led_toggle(void); /* application GPIO */
-
-/* Toggle the LED every LED_TICKS */
-static void led_expired_cb(stim_t *timer) {
-    (void)timer;
-    led_toggle();
-}
-```
-
-The callback receives the expired timer; with several timers, tell them apart by comparing that pointer or by using `timer->user_data`, which is stored by `stim_init_timer()`.
-
-### 2. Initialize the group and the timer
-
-```c
-stim_group_config_t config = {
-    .expired_cb = led_expired_cb,
-    .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
-    .command_buffer = command_buffer,
-    .command_queue_size = 16,
-    .expired_buffer = expired_buffer,
-    .expired_queue_size = 16,
-};
-stim_init_group(&group, &config);
-
-stim_init_timer(&led_timer, LED_TICKS, 0);
-
-(void)stim_start_timer(&led_timer, &group); /* non-zero: queue full or invalid argument */
-```
-
-* `command_buffer` / `command_queue_size` are mandatory; `expired_buffer` / `expired_queue_size` are required in `STIM_CALLBACK_MODE_DEFERRED` only
-* Queue sizes must be powers of two in `[STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE]`; the expired-event queue size is checked only in deferred mode. One slot of each ring stays free, so 16 elements hold at most 15 pending commands or events
-* `expired_cb` may be a null pointer (`0`), in which case expirations are only counted
-* Both buffers are referenced rather than copied and must stay valid for the lifetime of the group
-* `stim_tick_t` is the unsigned tick type (`uint32_t` by default) of the timebase, the periods and the expiration times; `STIM_MAX_PERIOD_TICKS` is derived from it, and `stim_tick_diff_t` must be its signed counterpart of the same width
-* The period must be in `[1, STIM_MAX_PERIOD_TICKS]`; `stim_init_timer()` clears the timer state, so the period and the user data are passed there
-* Start and stop are asynchronous: they only post a command, and the timer really starts or stops when `stim_poll()` processes it
-* A running timer must not be copied or moved, because the group keeps a pointer to the node embedded in it, and `stim_init_timer()` must not be called on a timer that is still linked in a group
-* All functions validate their arguments: an invalid argument returns -1, and a successful call returns 0 except `stim_poll()` (number of dropped events) and `stim_get_event_count()` (the count). `stim_start_timer()` / `stim_stop_timer()` also return non-zero when the command queue is full
-
-`stim_tick_t` and `stim_tick_diff_t` are the only width-dependent types: change both together, keeping the same width, to adjust the timebase range.
-
-### 3. Update the timebase, poll and dispatch
-
-```c
-/* Called by the 1 ms SysTick interrupt */
-void systick_handler(void) {
-    (void)stim_timebase_inc(&group);
-}
-
-for (;;) {
-    (void)stim_poll(&group);        /* applies the commands, checks the expirations */
-    (void)stim_dispatch(8, &group); /* runs led_expired_cb (deferred mode) */
-}
-```
-
-Call `stim_timebase_inc()` at a fixed rate for every group: one tick of the timebase is the resolution of every period. `stim_poll()` either calls the expiration callback (`STIM_CALLBACK_MODE_IMMEDIATE`) or queues the event (`STIM_CALLBACK_MODE_DEFERRED`), and returns the number of events dropped because the expired-event queue was full, or -1 when `group` is NULL. Keep the callback short: immediate mode runs it inside `stim_poll()`, deferred mode runs it inside `stim_dispatch()`. Within a group, `stim_poll()` and `stim_dispatch()` each accept a single execution context, `stim_poll()` must not be called from a callback, and the interval between two `stim_poll()` calls must not exceed `STIM_MAX_PERIOD_TICKS` ticks.
-
-### 4. Complete example
-
-```c
-#include "simpletimer.h"
-
-#define LED_TICKS 500 /* 500 ms with a 1 ms timebase */
 
 static stim_t led_timer;
 static stim_group_t group;
 static stim_message_t command_buffer[16];
 static stim_message_t expired_buffer[16];
 
-extern void led_toggle(void); /* application GPIO */
+extern void wait_for_1ms_tick(void);
+extern void led_toggle(void);
 
-/* Toggle the LED every LED_TICKS */
 static void led_expired_cb(stim_t *timer) {
     (void)timer;
     led_toggle();
-}
-
-/* Called by the 1 ms SysTick interrupt */
-void systick_handler(void) {
-    (void)stim_timebase_inc(&group);
 }
 
 int main(void) {
@@ -230,21 +50,158 @@ int main(void) {
         .expired_cb = led_expired_cb,
         .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
         .command_buffer = command_buffer,
-        .command_queue_size = 16,
+        .command_queue_size = sizeof command_buffer / sizeof command_buffer[0],
         .expired_buffer = expired_buffer,
-        .expired_queue_size = 16,
+        .expired_queue_size = sizeof expired_buffer / sizeof expired_buffer[0],
     };
+
     if (stim_init_group(&group, &config) != 0)
         return -1;
-
-    if (stim_init_timer(&led_timer, LED_TICKS, 0) != 0)
+    if (stim_init_timer(&led_timer, 500, 0) != 0)
+        return -1;
+    if (stim_start_timer(&led_timer, &group) != 0)
+        return -1;
+    if (stim_poll(&group) != 0)
         return -1;
 
-    (void)stim_start_timer(&led_timer, &group);
-
     for (;;) {
-        (void)stim_poll(&group);
-        (void)stim_dispatch(8, &group);
+        wait_for_1ms_tick();
+        stim_timebase_inc(&group);
+        if (stim_poll(&group) != 0)
+            return -1;
+        stim_dispatch(8, &group);
     }
 }
 ```
+
+The first `stim_poll()` applies the start command at tick 0. Each tick thereafter advances the timebase, polls for expirations and dispatches up to eight notifications. The LED toggles at dispatch time, so a backlog can cause several toggles in quick succession. The example treats any dropped command or notification as an error.
+
+### When start and stop take effect
+
+`stim_timebase_inc()` only advances the specified group's timebase by one tick. `stim_start_timer()` and `stim_stop_timer()` only enqueue commands. **Each `stim_poll()` reads the timebase once, processes commands in FIFO order, then checks deadlines.** The entire poll uses the same time snapshot.
+
+Consider a timer with a period of three ticks, a deferred callback and enough queue space. Assume no calls to `stim_dispatch()` during this interval.
+
+| Tick | Action | Result |
+| ---: | --- | --- |
+| 4 | Call `stim_start_timer()` | The command is queued. The timer is still stopped |
+| 10 | Call `stim_poll()` | The timer starts with its first deadline at tick 13 |
+| 20 | Call `stim_poll()` again | The poll processes expirations at 13, 16 and 19. The next deadline is 22 |
+| 21 | Queue a stop and call `stim_poll()` | The timer stops. All three queued notifications can still be dispatched |
+
+* **Repeated commands** depend on timer state when processed. Starting a running timer preserves its deadline. Stopping a stopped timer has no effect. To restart from the current poll, queue a stop followed by a start and check both return values.
+* **Stopping during catch-up** depends on which poll applies the command. A stop queued before the poll at tick 20 skips all three unprocessed expirations. In immediate mode, a stop posted by the first callback waits until the next poll, so the current poll still handles the other two expirations.
+* **Polling cost** grows with the number of elapsed periods. Each new deadline is the previous deadline plus one period. A late poll catches up one period at a time. Keep callbacks short and poll often enough to keep the total notifications dropped per call within `INT_MAX`. Checking the head of the ordered doubly linked list takes O(1). Inserting or rescheduling a timer takes up to O(n).
+
+Set `period_ticks` between 1 and `STIM_MAX_PERIOD_TICKS` inclusive. Keep successive polls at most that many ticks apart while timers run so deadlines compare correctly across timebase wrap. With the default `uint32_t` type for `stim_tick_t`, the limit is 2,147,483,647. If you change the tick width, keep `stim_tick_diff_t` as the signed type of the same width and verify that converting a wrapped difference gives the expected signed value on the target.
+
+### Callbacks, counts and queues
+
+| Mode | Expiration handling | Required queues |
+| --- | --- | --- |
+| `STIM_CALLBACK_MODE_IMMEDIATE` | Call `expired_cb` inside `stim_poll()` | Command |
+| `STIM_CALLBACK_MODE_DEFERRED` | Queue the timer pointer for `stim_dispatch()` to call `expired_cb` in FIFO order | Command and expiration |
+
+Set `expired_cb` to `NULL` to count expirations without sending notifications. Choose immediate mode to omit the expiration queue in this case. **Deferred mode always requires a valid expiration queue**, even with a null callback.
+
+* Use a designated initializer for `stim_group_config_t` to initialize unused fields too. In immediate mode, `expired_buffer` and `expired_queue_size` can be `NULL` and 0. A zero `callback_mode` selects deferred delivery. Initialization does not validate the enum. An unknown mode counts expirations and suppresses callbacks.
+* Give each queue its own `stim_message_t` array with a power-of-two length from 2 through 256. One slot stays free, so 16 elements hold 15 messages. A full command queue rejects new commands. A full expiration queue drops new notifications.
+* `stim_poll()` increments the timer's `event_count` before each notification attempt. This includes expirations with no callback or a dropped notification. The count wraps from 65535 to 0 and survives starts and stops. Setting the count leaves deadlines and queues unchanged. The port lock covers each read or write separately. A read followed by a reset can lose intervening increments.
+
+### Return values
+
+| Function | Return value |
+| --- | --- |
+| `stim_init_group` | 0 on success, -1 for a null group, configuration or required buffer, or an invalid required queue length |
+| `stim_init_timer` | 0 on success, -1 for a null timer or a period outside the allowed range. `user_data` may be null |
+| `stim_start_timer`, `stim_stop_timer` | 0 if queued, 1 if the queue is full and the command was rejected, -1 for a null timer or group |
+| `stim_poll` | Notifications dropped by this call, 0 in immediate mode or without a callback. -1 for a null group |
+| `stim_dispatch` | Delivers up to `max_event_count` notifications. Zero requests none. Returns -1 for a null group and 0 otherwise |
+| `stim_timebase_inc`, `stim_set_event_count` | 0 on success, -1 for a null group or timer respectively |
+| `stim_get_event_count` | -1 for a null timer, otherwise the current count converted to `int`. Representing 0 through 65535 requires `INT_MAX >= 65535` |
+
+### Object lifetime and reuse
+
+Keep initialized `stim_t` and `stim_group_t` objects at stable addresses. Their list links can point back to themselves even when a timer is stopped or a group is empty. The configuration may go out of scope after initialization. The queue buffers must remain valid for the group's lifetime. Use a timer with one group at a time. The library does not check ownership.
+
+A deferred notification stores only a timer pointer. The callback sees the live object, which may have stopped or expired again. Identify timers by pointer or by `timer->user_data`.
+
+Before freeing, reinitializing or moving a timer to another group, prevent new requests, ensure any necessary stop was queued and applied by `stim_poll()`, dispatch remaining notifications for that timer and wait for outstanding callbacks. Keep the object referenced by `user_data` alive through its last use. Stop all timers before reinitializing a group. Resetting its list head leaves the individual timer links untouched.
+
+## Porting
+
+### Concurrency
+
+Use one poller and one dispatcher per group. Neither may reenter itself. Do not call `stim_poll()` from a callback.
+
+If an interrupt advances the timebase, it shares that counter with the poller even when all queue operations run in the main loop. Implement interrupt-safe critical sections or serialize these accesses externally. Enable the interrupt only after initialization. Remove the corresponding `stim_timebase_inc()` from the main loop and keep polling and dispatching.
+
+### Platform hooks
+
+The hooks in [simpletimer_port.h](simpletimer_port.h) default to no-ops. To use your own header, compile the library and application with `-DSTIM_PORT_HEADER='"my_port.h"'`.
+
+The port header must define `stim_lock_state_t`, which defaults to `int`. The library passes the value returned by `stim_lock()` unchanged to the matching `stim_unlock()`. Custom ports can use the platform's native type for saved interrupt state. To update an existing port whose hooks use `int`, add `typedef int stim_lock_state_t;` to its header.
+
+| Hook | Role |
+| --- | --- |
+| `stim_lock()`, `stim_unlock(state)` | Protect timebase and count accesses and both queue producers. Serialize command producers and restore the state saved by each matching lock call |
+| `STIM_ACQUIRE()` | On either side, check the other side's index before accessing the slot |
+| `STIM_RELEASE()` | Publish the write index after writing a message. Advance the read index after copying it to release the slot |
+
+Queue consumers run without the lock. If producers and consumers can overlap, even on one core, verify atomic index access, compiler and hardware ordering, and visibility of shared data. `volatile` alone cannot synchronize threads. Serialize access externally if these guarantees are unavailable.
+
+### Bare-metal Cortex-M example
+
+This example assumes a single core, interrupts masked by PRIMASK for every participating handler, atomic index access and a CMSIS `__DMB()` that provides the required ordering.
+
+```c
+#include <stdint.h>
+#include "cmsis_compiler.h"
+
+typedef uint32_t stim_lock_state_t;
+
+static inline stim_lock_state_t stim_lock(void) {
+    stim_lock_state_t state = __get_PRIMASK();
+    __disable_irq();
+    return state;
+}
+
+static inline void stim_unlock(stim_lock_state_t state) {
+    __set_PRIMASK(state);
+}
+
+#define STIM_ACQUIRE() __DMB()
+#define STIM_RELEASE() __DMB()
+```
+
+### FreeRTOS example
+
+If the port provides these APIs and all participating interrupts may use the corresponding FreeRTOS calls, replace the lock state type and functions above with the following. Keep the queue barriers appropriate for the target.
+
+```c
+#include "FreeRTOS.h"
+#include "task.h"
+
+typedef UBaseType_t stim_lock_state_t;
+
+static inline stim_lock_state_t stim_lock(void) {
+    if (xPortIsInsideInterrupt())
+        return taskENTER_CRITICAL_FROM_ISR();
+    taskENTER_CRITICAL();
+    return 0;
+}
+
+static inline void stim_unlock(stim_lock_state_t state) {
+    if (xPortIsInsideInterrupt()) {
+        taskEXIT_CRITICAL_FROM_ISR(state);
+    } else {
+        taskEXIT_CRITICAL();
+    }
+}
+```
+
+Check the port's interrupt priority limits and critical section behavior before scheduler startup. Task-only callers can use task critical sections. Avoid task mutexes in interrupt handlers.
+
+### Multiple cores
+
+All cores accessing the same state must share the lock. If an interrupt can take a spinlock, mask participating local interrupts before acquiring it and restore the mask after releasing it. Otherwise an interrupt may preempt the lock holder and wait forever. Define the shared lock once. A static variable in a `static inline` header function creates a separate copy per translation unit. Non-coherent caches require non-cacheable shared memory or explicit cache maintenance.

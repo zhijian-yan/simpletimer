@@ -3,12 +3,16 @@
 
 /**
  * @file
- * @brief Platform hooks of SimpleTimer: the critical section and queue
- * ordering barriers.
+ * @brief Critical sections and queue ordering for SimpleTimer.
  *
- * This file belongs to the application: adapt it to the target and keep it
- * across library updates. To keep it outside the library tree, define
- * STIM_PORT_HEADER to its name.
+ * The defaults suffice when all operations on a group and its timers run
+ * serially. Define STIM_PORT_HEADER to use an application-provided header.
+ *
+ * If queue producers and consumers can overlap, the platform must guarantee
+ * atomic index accesses and order the slot and index accesses at both compiler
+ * and hardware levels. Volatile indices alone do not provide portable thread
+ * synchronization. Serialize access externally if the platform cannot provide
+ * these guarantees.
  */
 
 #ifndef SIMPLETIMER_PORT_H
@@ -19,65 +23,64 @@ extern "C" {
 #endif
 
 /**
+ * @brief State saved on entry to a critical section.
+ *
+ * Select a type that can hold the platform's saved state without loss.
+ * The library passes it unchanged from stim_lock() to stim_unlock().
+ */
+typedef int stim_lock_state_t;
+
+/**
  * @brief Enter the critical section.
  *
- * The library calls this around the state shared between contexts: the group
- * timebase, a timer's event count and the producer side of both queues (write
- * index and entry write). It serializes the command queue's producers. Each
- * queue's single consumer updates its read index without the lock, using its
- * single-consumer rule and the STIM_ACQUIRE() / STIM_RELEASE() barriers.
- * Called by stim_timebase_inc(), stim_start_timer(), stim_stop_timer(),
- * stim_set_event_count(), stim_get_event_count() and stim_poll(); poll also
- * re-enters through stim_queue_send() for expired events in deferred mode.
+ * Protect timebase and event count accesses and serialize producers of each
+ * queue. The single consumer of each queue reads messages without this lock.
+ * The lock does not protect the timer list or cover callback execution.
+ *
+ * stim_timebase_inc(), stim_start_timer(), stim_stop_timer(), both event
+ * count accessors and stim_poll() use this hook. Polling takes separate
+ * critical sections for the time snapshot, each count increment and each
+ * deferred enqueue attempt.
  *
  * @return Opaque pre-entry state, passed back to stim_unlock(), which must
  *         restore it exactly.
  *
- * @note The default no-op is correct only while one execution context uses the
- *       group.
- * @note Keep the hooks stateless: a static inline definition is private per
- *       translation unit, so a function-local static would be one per TU, not
- *       one per program.
- * @note If a hook may run in an ISR, disable interrupts or use the ISR-safe
- *       RTOS critical section; a mutex is not ISR-safe, and a spinlock that
- *       does not mask local interrupts deadlocks when an ISR preempts its
- *       holder. For task-only use, an RTOS critical section or mutex works.
+ * @note Share the same lock across all contexts that access the same state.
+ *       A static variable in a static inline hook is local to its translation
+ *       unit.
+ * @note If a hook can run in an ISR, use an ISR-safe critical section. Prevent
+ *       local interrupts that may take a spinlock from preempting its holder.
+ *       Masking local interrupts alone cannot exclude other cores.
  */
-static inline int stim_lock(void) {
+static inline stim_lock_state_t stim_lock(void) {
     return 0;
 }
 
 /**
  * @brief Leave the critical section entered by stim_lock().
  *
- * @param stim_lock_state Value returned by the matching stim_lock() call.
+ * @param state Value returned by the matching stim_lock() call.
  *
- * @note If nesting is supported, restore the outermost state; save and restore
- *       the interrupt mask instead of unconditionally enabling interrupts.
+ * @note Restore the state saved by this specific call to stim_lock(), even
+ *       if interrupts were already masked on entry.
  */
-static inline void stim_unlock(int stim_lock_state) {
-    (void)stim_lock_state;
+static inline void stim_unlock(stim_lock_state_t state) {
+    (void)state;
 }
 
 /**
- * @brief Ordering barrier between a queue entry and its index.
+ * @brief Order a successful index check before accessing the slot.
  *
- * Called after a queue index load and before touching the data it protects.
- *
- * @note The default no-op is enough on a single core. A multi-core target needs
- *       a real acquire barrier (e.g. CMSIS __DMB()): volatile alone provides no
- *       ordering, so a core could observe an index before the entry.
+ * The producer checks for space before reusing a slot. The consumer checks
+ * for a published message before reading it.
  */
 #define STIM_ACQUIRE() ((void)0)
 
 /**
- * @brief Ordering barrier before a queue index is stored.
+ * @brief Order the slot access before advancing the local index.
  *
- * Called before the index that publishes a queue entry is written, so the
- * entry is visible first.
- *
- * @note The default no-op is enough on a single core; a multi-core target needs
- *       a real release barrier. Keep it consistent with STIM_ACQUIRE().
+ * The producer publishes the message via write_index. The consumer releases
+ * the slot for reuse via read_index after copying the message.
  */
 #define STIM_RELEASE() ((void)0)
 

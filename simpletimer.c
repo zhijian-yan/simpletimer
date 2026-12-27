@@ -27,34 +27,32 @@
 
 int stim_timebase_inc(stim_group_t *group) {
     stim_check_param(group);
-    int stim_lock_state;
-    stim_lock_state = stim_lock();
+    stim_lock_state_t lock_state = stim_lock();
     group->timebase_ticks += 1;
-    stim_unlock(stim_lock_state);
+    stim_unlock(lock_state);
     return 0;
 }
 
 static stim_tick_t stim_get_timebase(stim_group_t *group) {
-    int stim_lock_state;
-    stim_lock_state = stim_lock();
+    stim_lock_state_t lock_state = stim_lock();
     stim_tick_t ticks = group->timebase_ticks;
-    stim_unlock(stim_lock_state);
+    stim_unlock(lock_state);
     return ticks;
 }
 
 static int stim_queue_send(stim_queue_t *queue, const stim_message_t *message) {
-    int stim_lock_state = stim_lock();
+    stim_lock_state_t lock_state = stim_lock();
     uint8_t w = queue->write_index;
     uint8_t next = (w + 1) & queue->capacity;
     if (next == queue->read_index) {
-        stim_unlock(stim_lock_state);
+        stim_unlock(lock_state);
         return 1;
     }
     STIM_ACQUIRE();
     queue->buffer[w] = *message;
     STIM_RELEASE();
     queue->write_index = next;
-    stim_unlock(stim_lock_state);
+    stim_unlock(lock_state);
     return 0;
 }
 
@@ -180,9 +178,9 @@ int stim_poll(stim_group_t *group) {
         if ((stim_tick_diff_t)(timer->expire_ticks - now) <= 0) {
             stim_list_del(timer);
             timer->expire_ticks += timer->period_ticks;
-            int stim_lock_state = stim_lock();
+            stim_lock_state_t lock_state = stim_lock();
             timer->event_count += 1;
-            stim_unlock(stim_lock_state);
+            stim_unlock(lock_state);
             stim_list_add(timer, &group->head, now);
             if (group->expired_cb) {
                 if (group->callback_mode == STIM_CALLBACK_MODE_IMMEDIATE) {
@@ -212,16 +210,16 @@ int stim_dispatch(uint8_t max_event_count, stim_group_t *group) {
 
 int stim_set_event_count(stim_t *timer, uint16_t event_count) {
     stim_check_param(timer);
-    int stim_lock_state = stim_lock();
+    stim_lock_state_t lock_state = stim_lock();
     timer->event_count = event_count;
-    stim_unlock(stim_lock_state);
+    stim_unlock(lock_state);
     return 0;
 }
 
 int stim_get_event_count(const stim_t *timer) {
     stim_check_param(timer);
-    int stim_lock_state = stim_lock();
+    stim_lock_state_t lock_state = stim_lock();
     uint16_t event_count = timer->event_count;
-    stim_unlock(stim_lock_state);
+    stim_unlock(lock_state);
     return (int)event_count;
 }
