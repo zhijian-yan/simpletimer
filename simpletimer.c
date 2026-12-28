@@ -67,33 +67,40 @@ static int stim_queue_receive(stim_queue_t *queue, stim_message_t *message) {
     return 0;
 }
 
+static inline stim_tick_diff_t stim_deadline_offset(struct stim_node *node,
+                                                    stim_tick_t now) {
+    const stim_t *timer = stim_container_of(node, stim_t, node);
+    return (stim_tick_diff_t)(timer->expire_ticks - now);
+}
+
 static void stim_list_add(stim_t *timer, struct stim_node *head,
                           stim_tick_t now) {
-    struct stim_node *posi;
     struct stim_node *node = &timer->node;
-    if (node->next == node) {
-        for (posi = head->next; posi != head; posi = posi->next) {
-            stim_t *entry = stim_container_of(posi, stim_t, node);
-            if ((stim_tick_diff_t)(timer->expire_ticks - now) <
-                (stim_tick_diff_t)(entry->expire_ticks - now)) {
+    if (node->next != node)
+        return;
+    struct stim_node *pos = head;
+    struct stim_node *tail = head->prev;
+    stim_tick_diff_t offset = stim_deadline_offset(node, now);
+    if (tail != head && offset < stim_deadline_offset(tail, now)) {
+        for (pos = head->next; pos != tail; pos = pos->next) {
+            if (offset < stim_deadline_offset(pos, now))
                 break;
-            }
         }
-        node->next = posi;
-        node->prev = posi->prev;
-        posi->prev->next = node;
-        posi->prev = node;
     }
+    node->next = pos;
+    node->prev = pos->prev;
+    pos->prev->next = node;
+    pos->prev = node;
 }
 
 static void stim_list_del(stim_t *timer) {
     struct stim_node *node = &timer->node;
-    if (node->next != node) {
-        node->prev->next = node->next;
-        node->next->prev = node->prev;
-        node->next = node;
-        node->prev = node;
-    }
+    if (node->next == node)
+        return;
+    node->prev->next = node->next;
+    node->next->prev = node->prev;
+    node->next = node;
+    node->prev = node;
 }
 
 int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
