@@ -37,13 +37,6 @@ int stim_timebase_inc(stim_group_t *group) {
     return 0;
 }
 
-static stim_tick_t stim_get_timebase(stim_group_t *group) {
-    stim_lock_state_t lock_state = stim_lock();
-    stim_tick_t ticks = group->timebase_ticks;
-    stim_unlock(lock_state);
-    return ticks;
-}
-
 static int stim_queue_send(stim_queue_t *queue, const stim_message_t *message) {
     stim_lock_state_t lock_state = stim_lock();
     uint8_t w = queue->write_index;
@@ -165,9 +158,12 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group) {
     return stim_queue_send(&group->command_queue, &message);
 }
 
-static void stim_process_commands(stim_tick_t now, stim_group_t *group) {
+static void stim_process_commands(stim_tick_t now, uint8_t command_end,
+                                  stim_group_t *group) {
+    stim_queue_t *queue = &group->command_queue;
     stim_message_t message;
-    while (!stim_queue_receive(&group->command_queue, &message)) {
+    while (queue->read_index != command_end &&
+           !stim_queue_receive(queue, &message)) {
         if (message.command == STIM_COMMAND_START &&
             message.timer->state == STIM_STATE_STOPPED) {
             message.timer->state = STIM_STATE_RUNNING;
@@ -185,8 +181,11 @@ int stim_poll(stim_group_t *group) {
     stim_check_param(group);
     int ret = 0;
     stim_message_t message = {0};
-    stim_tick_t now = stim_get_timebase(group);
-    stim_process_commands(now, group);
+    stim_lock_state_t lock_state = stim_lock();
+    stim_tick_t now = group->timebase_ticks;
+    uint8_t command_end = group->command_queue.write_index;
+    stim_unlock(lock_state);
+    stim_process_commands(now, command_end, group);
     while (group->head.next != &group->head) {
         stim_t *timer = stim_container_of(group->head.next, stim_t, node);
         if ((stim_tick_diff_t)(timer->expire_ticks - now) <= 0) {

@@ -34,15 +34,17 @@ typedef int stim_lock_state_t;
  * @brief Enter the critical section.
  *
  * Protect timebase and event count accesses and serialize producers of each
- * queue. The single consumer of each queue reads messages without this lock.
+ * queue. Use the same lock for timebase updates, command enqueue operations
+ * and the poll snapshot. Consumers dequeue messages outside the lock.
  * The lock does not protect the timer list or cover callback execution.
  *
  * stim_timebase_inc(), stim_start_timer(), stim_stop_timer(), the event
  * count accessors and stim_poll() use this hook. stim_take_event_count()
- * reads and clears the count in one critical section. Polling takes separate
- * critical sections for the time snapshot, each count update and each
- * deferred enqueue attempt. With a NULL callback, stim_poll() updates the
- * count once per due timer. Otherwise it updates the count per expiration.
+ * reads and clears the count in one critical section. stim_poll() captures
+ * the timebase and command queue write index together, then takes separate
+ * critical sections for each count update and each deferred enqueue attempt.
+ * With a NULL callback, stim_poll() updates the count once per due timer.
+ * Otherwise it updates the count per expiration.
  *
  * @return Opaque pre-entry state, passed back to stim_unlock(), which must
  *         restore it exactly.

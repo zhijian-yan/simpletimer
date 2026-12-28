@@ -78,7 +78,9 @@ The first `stim_poll()` applies the start command at tick 0. Each tick thereafte
 
 ### When start and stop take effect
 
-`stim_timebase_inc()` only advances the specified group's timebase by one tick. `stim_start_timer()` and `stim_stop_timer()` only enqueue commands. **Each `stim_poll()` reads the timebase once, processes commands in FIFO order, then checks deadlines.** The entire poll uses the same time snapshot.
+`stim_timebase_inc()` only advances the specified group's timebase by one tick. `stim_start_timer()` and `stim_stop_timer()` only enqueue commands. **Each `stim_poll()` reads the timebase and the command queue write index in one critical section.** It applies the commands queued at that snapshot in FIFO order, then checks deadlines against the captured tick.
+
+Commands queued after the snapshot wait for the next poll, even if the current poll is still processing commands. This limits each poll to at most `command_queue_size - 1` commands and prevents a new timer from starting at an earlier poll's tick.
 
 Consider a timer with a period of three ticks, a deferred callback and enough queue space. Assume no calls to `stim_dispatch()` during this interval.
 
@@ -89,8 +91,8 @@ Consider a timer with a period of three ticks, a deferred callback and enough qu
 | 20 | Call `stim_poll()` again | The poll processes expirations at 13, 16 and 19. The next deadline is 22 |
 | 21 | Queue a stop and call `stim_poll()` | The timer stops. All three queued notifications can still be dispatched |
 
-* **Repeated commands** depend on timer state when processed. Starting a running timer preserves its deadline. Stopping a stopped timer has no effect. To restart from the current poll, queue a stop followed by a start and check both return values.
-* **Stopping during catch-up** depends on which poll applies the command. A stop queued before the poll at tick 20 skips all three unprocessed expirations. In immediate mode, a stop posted by the first callback waits until the next poll, so the current poll still handles the other two expirations.
+* **Repeated commands** depend on timer state when processed. Starting a running timer preserves its deadline. Stopping a stopped timer has no effect. To restart, queue a stop followed by a start and check both return values. If a poll takes its snapshot between the two commands, the restart waits for the next poll.
+* **Stopping during catch-up** depends on when the stop is queued. A stop queued before the snapshot at tick 20 skips all three unprocessed expirations. A stop queued after the snapshot leaves all three expirations due, even if the poll has yet to check deadlines. A stop from an immediate callback also waits for the next poll.
 * **Catch-up** follows the original schedule. With `expired_cb == NULL`, `stim_poll()` updates each due timer once. In the example above, a single update at tick 20 would account for all three expirations and advance the deadline to tick 22. With a callback, `stim_poll()` processes each expiration separately. Keep callbacks short and poll often enough to keep the total notifications dropped per call within `INT_MAX`.
 * **List operations** take O(1) to check the earliest deadline and up to O(n) to insert or reschedule a timer.
 
@@ -151,7 +153,7 @@ The port header must define `stim_lock_state_t`, which defaults to `int`. The li
 | `STIM_ACQUIRE()` | On either side, check the other side's index before accessing the slot |
 | `STIM_RELEASE()` | Publish the write index after writing a message. Advance the read index after copying it to release the slot |
 
-Queue consumers run without the lock. If producers and consumers can overlap, even on one core, verify atomic index access, compiler and hardware ordering, and visibility of shared data. `volatile` alone cannot synchronize threads. Serialize access externally if these guarantees are unavailable.
+Use the same lock for timebase updates, command enqueue operations and the poll snapshot. The poll releases the lock immediately after taking the snapshot. Consumers dequeue messages without the lock. If producers and consumers can overlap, even on one core, verify atomic index access, compiler and hardware ordering, and visibility of shared data. `volatile` alone cannot synchronize threads. Serialize access externally if these guarantees are unavailable.
 
 ### Bare-metal Cortex-M example
 

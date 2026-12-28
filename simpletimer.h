@@ -298,8 +298,9 @@ int stim_start_timer(stim_t *timer, stim_group_t *group);
 /**
  * @brief Queue a request to stop a timer.
  *
- * stim_poll() applies the stop before checking deadlines, skipping any
- * unprocessed expirations. A stop applied to a stopped timer has no effect.
+ * A stop queued before the poll snapshot takes effect before the deadline
+ * check and skips unprocessed expirations. A stop queued after the snapshot
+ * waits for the next poll. Stopping an already stopped timer has no effect.
  * Previously queued expiration messages remain available to stim_dispatch().
  *
  * @param timer Initialized timer to stop.
@@ -311,9 +312,11 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group);
 /**
  * @brief Process pending commands and check timer expiration.
  *
- * Read the timebase once, apply commands in FIFO order, then process deadlines
- * due at that snapshot. Advance deadlines by the full number of elapsed
- * periods even when the event count reaches STIM_MAX_EVENT_COUNT.
+ * Read the timebase and command queue write index in one critical section.
+ * Apply only the commands queued at that snapshot, in FIFO order, then
+ * process deadlines due at the captured tick. Commands queued after the
+ * snapshot wait for the next poll, including those from immediate callbacks.
+ * Deadlines advance even when the event count reaches STIM_MAX_EVENT_COUNT.
  *
  * With a NULL expired_cb, update each due timer once. Count all expirations
  * through the snapshot and advance to the first deadline after it.
@@ -321,7 +324,6 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group);
  * With a non-NULL expired_cb, process one expiration at a time. Advance the
  * deadline and update the count before invoking the callback or queuing the
  * timer pointer for stim_dispatch(). A full queue drops the new notification.
- * Commands from immediate callbacks wait until a later poll.
  *
  * @param group Initialized timer group.
  * @return -1 if group is NULL. Otherwise the number of notifications dropped
