@@ -191,7 +191,7 @@ int stim_poll(stim_group_t *group) {
         if ((stim_tick_diff_t)(timer->expire_ticks - now) <= 0) {
             stim_list_del(timer);
             stim_tick_t count = 1;
-            // batch expirations only when no callback is configured
+            // batch elapsed periods in count-only mode
             if (!group->expired_cb) {
                 stim_tick_t elapsed = now - timer->expire_ticks;
                 if (elapsed >= timer->period_ticks)
