@@ -34,8 +34,8 @@ Compile [simpletimer.c](simpletimer.c) and include [simpletimer.h](simpletimer.h
 
 static stim_t led_timer;
 static stim_group_t group;
-static stim_message_t command_buffer[16];
-static stim_message_t expired_buffer[16];
+static stim_message_t commands[16];
+static stim_message_t expirations[16];
 
 extern void wait_for_1ms_tick(void);
 extern void led_toggle(void);
@@ -46,13 +46,13 @@ static void led_expired_cb(stim_t *timer) {
 }
 
 int main(void) {
-    stim_group_config_t config = {
+    const stim_group_config_t config = {
         .expired_cb = led_expired_cb,
         .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
-        .command_buffer = command_buffer,
-        .command_queue_size = sizeof command_buffer / sizeof command_buffer[0],
-        .expired_buffer = expired_buffer,
-        .expired_queue_size = sizeof expired_buffer / sizeof expired_buffer[0],
+        .command_queue_buffer = commands,
+        .expired_queue_buffer = expirations,
+        .command_queue_size = sizeof commands / sizeof commands[0],
+        .expired_queue_size = sizeof expirations / sizeof expirations[0],
     };
 
     if (stim_init_group(&group, &config) != 0)
@@ -105,8 +105,8 @@ Set `period_ticks` between 1 and `STIM_MAX_PERIOD_TICKS` inclusive. Keep success
 
 Set `expired_cb` to `NULL` to count expirations without sending notifications. Choose immediate mode to omit the expiration queue in this case. **Deferred mode always requires a valid expiration queue**, even with a null callback.
 
-* Use a designated initializer for `stim_group_config_t` to initialize unused fields too. In immediate mode, `expired_buffer` and `expired_queue_size` can be `NULL` and 0. A zero `callback_mode` selects deferred delivery. Initialization does not validate the enum. An unknown mode counts expirations and suppresses callbacks.
-* Give each queue its own `stim_message_t` array with a power-of-two length from 2 through 256. One slot stays free, so 16 elements hold 15 messages. A full command queue rejects new commands. A full expiration queue drops new notifications.
+* `stim_init_group()` accepts a `const stim_group_config_t`. A zero `callback_mode` selects deferred delivery. Immediate mode ignores `expired_queue_buffer` and `expired_queue_size`, so you can omit both from a designated initializer.
+* Provide `command_queue_buffer` in both modes. In deferred mode, provide a separate, non-overlapping `expired_queue_buffer`. Each queue size is the number of `stim_message_t` elements in its array and must be a power of two from 2 through 256. One slot stays free, so 16 elements hold 15 messages. A full command queue rejects new commands. A full expiration queue drops new notifications.
 * `stim_poll()` counts expirations even when there is no callback or a notification is dropped. It checks how much room remains before adding to `event_count`, so the count saturates at `STIM_MAX_EVENT_COUNT` (65535) without wrapping. Starts and stops preserve the count. At the limit, deadlines still advance and notification attempts continue. Excess expirations are not saved for the next read.
 * `stim_get_event_count()` reads the count without clearing it. `stim_set_event_count()` sets it to a specified value. To read and clear the count, use `stim_take_event_count()`. It performs both steps in one critical section so a concurrent increment cannot fall between them when the port lock is configured correctly. Setting or clearing the count leaves the deadline and queued notifications unchanged.
 
@@ -114,7 +114,7 @@ Set `expired_cb` to `NULL` to count expirations without sending notifications. C
 
 | Function | Return value |
 | --- | --- |
-| `stim_init_group` | 0 on success, -1 for a null group, configuration or required buffer, or an invalid required queue length |
+| `stim_init_group` | 0 on success, -1 for a null group or configuration, an unknown callback mode, a missing required buffer, an invalid required queue size or identical buffer pointers in deferred mode |
 | `stim_init_timer` | 0 on success, -1 for a null timer or a period outside the allowed range. `user_data` may be null |
 | `stim_start_timer`, `stim_stop_timer` | 0 if queued, 1 if the queue is full and the command was rejected, -1 for a null timer or group |
 | `stim_poll` | Notifications dropped by this call, 0 in immediate mode or without a callback. -1 for a null group |
@@ -125,7 +125,7 @@ Set `expired_cb` to `NULL` to count expirations without sending notifications. C
 
 ### Object lifetime and reuse
 
-Keep initialized `stim_t` and `stim_group_t` objects at stable addresses. Their list links can point back to themselves even when a timer is stopped or a group is empty. The configuration may go out of scope after initialization. The queue buffers must remain valid for the group's lifetime. Use a timer with one group at a time. The library does not check ownership.
+Failed initialization leaves the target timer or group unchanged. Keep initialized `stim_t` and `stim_group_t` objects at stable addresses. Their list links can point back to themselves even when a timer is stopped or a group is empty. The configuration may go out of scope after initialization. The queue buffers must remain valid for the group's lifetime. Use a timer with one group at a time. The library does not check ownership.
 
 A deferred notification stores only a timer pointer. The callback sees the live object, which may have stopped or expired again. Identify timers by pointer or by `timer->user_data`.
 

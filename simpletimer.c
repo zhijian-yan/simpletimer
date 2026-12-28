@@ -17,13 +17,17 @@
             return -1;          \
     } while (0)
 
-#define stim_is_pow2(val) (!(val == 0 || val & (val - 1)))
-
-#define stim_period_out_of_range(period) \
-    (period > STIM_MAX_PERIOD_TICKS || period == 0)
-
 #define stim_container_of(ptr, type, member) \
     ((type *)((char *)(ptr) - offsetof(type, member)))
+
+static inline int stim_period_valid(stim_tick_t period_ticks) {
+    return period_ticks > 0 && period_ticks <= STIM_MAX_PERIOD_TICKS;
+}
+
+static inline int stim_queue_size_valid(uint16_t size) {
+    return size >= STIM_MIN_QUEUE_SIZE && size <= STIM_MAX_QUEUE_SIZE &&
+           (size & (size - 1)) == 0;
+}
 
 int stim_timebase_inc(stim_group_t *group) {
     stim_check_param(group);
@@ -105,7 +109,7 @@ static void stim_list_del(stim_t *timer) {
 
 int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
     stim_check_param(timer);
-    stim_check_param(!stim_period_out_of_range(period_ticks));
+    stim_check_param(stim_period_valid(period_ticks));
     memset(timer, 0, sizeof(stim_t));
     timer->period_ticks = period_ticks;
     timer->user_data = user_data;
@@ -115,26 +119,29 @@ int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data) {
     return 0;
 }
 
-int stim_init_group(stim_group_t *group, stim_group_config_t *config) {
+int stim_init_group(stim_group_t *group, const stim_group_config_t *config) {
     stim_check_param(group);
     stim_check_param(config);
-    stim_check_param(config->command_buffer);
-    stim_check_param(stim_is_pow2(config->command_queue_size));
-    stim_check_param(config->command_queue_size <= STIM_MAX_QUEUE_SIZE);
-    stim_check_param(config->command_queue_size >= STIM_MIN_QUEUE_SIZE);
+    stim_check_param(config->callback_mode == STIM_CALLBACK_MODE_IMMEDIATE ||
+                     config->callback_mode == STIM_CALLBACK_MODE_DEFERRED);
+    stim_check_param(config->command_queue_buffer);
+    stim_check_param(stim_queue_size_valid(config->command_queue_size));
     if (config->callback_mode == STIM_CALLBACK_MODE_DEFERRED) {
-        stim_check_param(config->expired_buffer);
-        stim_check_param(stim_is_pow2(config->expired_queue_size));
-        stim_check_param(config->expired_queue_size <= STIM_MAX_QUEUE_SIZE);
-        stim_check_param(config->expired_queue_size >= STIM_MIN_QUEUE_SIZE);
+        stim_check_param(config->expired_queue_buffer);
+        stim_check_param(config->expired_queue_buffer !=
+                         config->command_queue_buffer);
+        stim_check_param(stim_queue_size_valid(config->expired_queue_size));
     }
     memset(group, 0, sizeof(stim_group_t));
     group->expired_cb = config->expired_cb;
     group->callback_mode = config->callback_mode;
-    group->command_queue.buffer = config->command_buffer;
+    group->command_queue.buffer = config->command_queue_buffer;
     group->command_queue.capacity = (uint8_t)(config->command_queue_size - 1);
-    group->expired_queue.buffer = config->expired_buffer;
-    group->expired_queue.capacity = (uint8_t)(config->expired_queue_size - 1);
+    if (config->callback_mode == STIM_CALLBACK_MODE_DEFERRED) {
+        group->expired_queue.buffer = config->expired_queue_buffer;
+        group->expired_queue.capacity =
+            (uint8_t)(config->expired_queue_size - 1);
+    }
     group->head.next = &group->head;
     group->head.prev = &group->head;
     return 0;
@@ -194,7 +201,7 @@ int stim_poll(stim_group_t *group) {
             timer->expire_ticks += timer->period_ticks * count;
             stim_lock_state_t lock_state = stim_lock();
             uint16_t current_count = timer->event_count;
-            if (count >= STIM_MAX_EVENT_COUNT - current_count)
+            if (count >= (uint16_t)(STIM_MAX_EVENT_COUNT - current_count))
                 timer->event_count = STIM_MAX_EVENT_COUNT;
             else
                 timer->event_count = (uint16_t)(current_count + count);
@@ -203,8 +210,7 @@ int stim_poll(stim_group_t *group) {
             if (group->expired_cb) {
                 if (group->callback_mode == STIM_CALLBACK_MODE_IMMEDIATE) {
                     group->expired_cb(timer);
-                } else if (group->callback_mode ==
-                           STIM_CALLBACK_MODE_DEFERRED) {
+                } else {
                     message.timer = timer;
                     ret += stim_queue_send(&group->expired_queue, &message);
                 }

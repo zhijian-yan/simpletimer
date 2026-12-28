@@ -198,28 +198,31 @@ typedef struct {
 /**
  * @brief Group initialization configuration.
  *
- * Initialize all fields. A C99 designated initializer zeroes omitted fields.
- * The configuration may go out of scope after stim_init_group(). Give each
- * queue its own storage for the group's lifetime.
+ * A C99 designated initializer zeroes omitted fields. Zero selects deferred
+ * delivery for callback_mode. The configuration may go out of scope after
+ * stim_init_group(). Keep queue buffers separate and valid for the group's
+ * lifetime.
  */
 typedef struct {
     /** Callback for each delivered expiration. Use NULL to count only. */
     void (*expired_cb)(stim_t *timer);
-    /** Choose a defined mode. Zero selects deferred delivery. */
+    /** Must be STIM_CALLBACK_MODE_DEFERRED or STIM_CALLBACK_MODE_IMMEDIATE. */
     stim_callback_mode_t callback_mode;
     /** Required storage for the command queue. */
-    stim_message_t *command_buffer;
-    /** Required in deferred mode even if expired_cb is NULL. */
-    stim_message_t *expired_buffer;
+    stim_message_t *command_queue_buffer;
     /**
-     * Length of command_buffer in elements, a power of two in
+     * Required in deferred mode even if expired_cb is NULL.
+     * Ignored in immediate mode.
+     */
+    stim_message_t *expired_queue_buffer;
+    /**
+     * Length of command_queue_buffer in elements, a power of two in
      * [STIM_MIN_QUEUE_SIZE, STIM_MAX_QUEUE_SIZE].
      */
     uint16_t command_queue_size;
     /**
-     * Length of expired_buffer in elements. Deferred mode uses the same
-     * bounds as command_queue_size. In immediate mode use NULL and 0 for
-     * the expiration buffer and size.
+     * Length of expired_queue_buffer in elements. Deferred mode uses the
+     * same size rules as command_queue_size. Ignored in immediate mode.
      */
     uint16_t expired_queue_size;
 } stim_group_config_t;
@@ -247,6 +250,7 @@ int stim_timebase_inc(stim_group_t *group);
  * @param user_data Optional pointer available as timer->user_data.
  *
  * @return 0 on success, -1 if timer is NULL or period_ticks is out of range.
+ *         An invalid period leaves the timer unchanged.
  *
  * @note Before reinitializing or freeing a timer, prevent new commands,
  *       ensure stim_poll() has applied any required stop, and drain pending
@@ -261,21 +265,20 @@ int stim_init_timer(stim_t *timer, stim_tick_t period_ticks, void *user_data);
  * running timers. Stop them and finish pending work before reusing a group.
  *
  * @param group Timer group to initialize in place.
- * @param config Settings to read and copy into the group.
+ * @param config Read-only settings. The group retains the buffer pointers.
  *
- * @return 0 on success, -1 if group or config is NULL, a required buffer is
- *         NULL or its configured length is invalid.
+ * @return 0 on success, -1 for a NULL group or config, an unknown callback
+ *         mode, a missing or incorrectly sized required buffer, or identical
+ *         queue buffer pointers in deferred mode. Failure leaves the group
+ *         unchanged.
  *
- * @note config->command_buffer must not be NULL, and
- *       config->command_queue_size must be a power of two between
- *       STIM_MIN_QUEUE_SIZE and STIM_MAX_QUEUE_SIZE.
- * @note config->expired_buffer and config->expired_queue_size follow the same
- *       rule in deferred mode even when expired_cb is NULL. Initialization
- *       reads both fields in immediate mode too.
- * @note The mode is not validated. An unknown value suppresses callbacks
- *       but expirations are still counted.
+ * @note Each required queue size must be a power of two between
+ *       STIM_MIN_QUEUE_SIZE and STIM_MAX_QUEUE_SIZE, inclusive.
+ * @note The command queue is always required. Deferred mode also requires
+ *       a separate expiration queue even when expired_cb is NULL. Immediate
+ *       mode ignores expired_queue_buffer and expired_queue_size.
  */
-int stim_init_group(stim_group_t *group, stim_group_config_t *config);
+int stim_init_group(stim_group_t *group, const stim_group_config_t *config);
 /**
  * @brief Queue a request to start a periodic timer.
  *

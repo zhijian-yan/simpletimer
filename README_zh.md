@@ -34,8 +34,8 @@
 
 static stim_t led_timer;
 static stim_group_t group;
-static stim_message_t command_buffer[16];
-static stim_message_t expired_buffer[16];
+static stim_message_t commands[16];
+static stim_message_t expirations[16];
 
 extern void wait_for_1ms_tick(void);
 extern void led_toggle(void);
@@ -46,13 +46,13 @@ static void led_expired_cb(stim_t *timer) {
 }
 
 int main(void) {
-    stim_group_config_t config = {
+    const stim_group_config_t config = {
         .expired_cb = led_expired_cb,
         .callback_mode = STIM_CALLBACK_MODE_DEFERRED,
-        .command_buffer = command_buffer,
-        .command_queue_size = sizeof command_buffer / sizeof command_buffer[0],
-        .expired_buffer = expired_buffer,
-        .expired_queue_size = sizeof expired_buffer / sizeof expired_buffer[0],
+        .command_queue_buffer = commands,
+        .expired_queue_buffer = expirations,
+        .command_queue_size = sizeof commands / sizeof commands[0],
+        .expired_queue_size = sizeof expirations / sizeof expirations[0],
     };
 
     if (stim_init_group(&group, &config) != 0)
@@ -105,8 +105,8 @@ int main(void) {
 
 将 `expired_cb` 设为 `NULL` 可只计数，不投递通知。此时选立即模式可省去到期队列。**延迟模式始终要求有效的到期队列**，即使回调为空。
 
-* 用指定初始化器填写 `stim_group_config_t`，确保未使用的字段也已初始化。立即模式下 `expired_buffer` 和 `expired_queue_size` 可设为 `NULL` 和 0。`callback_mode` 的零值为延迟模式。初始化不校验枚举值，未定义的模式只计数，不触发回调。
-* 每个队列使用独立的 `stim_message_t` 数组，长度为 2 到 256 之间的 2 的幂。环形队列保留一个空位，16 个元素最多存 15 条消息。命令队列满时新命令未入队，到期队列满时丢弃新通知。
+* `stim_init_group()` 接受 `const stim_group_config_t` 配置。`callback_mode` 为 0 时选择延迟模式。立即模式忽略 `expired_queue_buffer` 和 `expired_queue_size`，使用指定初始化器时可以省略这两个字段。
+* 两种模式都需要 `command_queue_buffer`。延迟模式还需提供与其不重叠的 `expired_queue_buffer`。队列长度按 `stim_message_t` 数组的元素个数计算，必须是 2 到 256 之间的 2 的幂。环形队列保留一个空位，16 个元素最多存 15 条消息。命令队列满时新命令未入队，到期队列满时丢弃新通知。
 * 即使没有回调或通知丢失，`stim_poll()` 也会累计到期次数。累加前先检查 `event_count` 距上限还有多少余量，达到 `STIM_MAX_EVENT_COUNT`（65535）后保持饱和，不会回绕。启停不会清零。计数饱和后，到期时间仍按原计划推进，通知仍按配置逐次处理。超出上限的次数不会留到下次读取。
 * `stim_get_event_count()` 只读取计数，`stim_set_event_count()` 将计数设为指定值。需要读取并清零时，使用 `stim_take_event_count()`。它在同一临界区内完成这两步，正确配置移植锁后可避免丢失两步之间的新增计数。设置或清零计数不会改变到期时间或已入队的通知。
 
@@ -114,7 +114,7 @@ int main(void) {
 
 | 接口 | 返回值 |
 | --- | --- |
-| `stim_init_group` | 成功返回 0。组或配置为空、必需的缓冲区为空或其长度无效时返回 -1 |
+| `stim_init_group` | 成功返回 0。组或配置为空、回调模式无效、缺少必需的缓冲区、必需的队列长度无效，或延迟模式下两个缓冲区的起始地址相同时返回 -1 |
 | `stim_init_timer` | 成功返回 0。定时器为空或周期越界时返回 -1，`user_data` 可为空 |
 | `stim_start_timer`、`stim_stop_timer` | 0 表示命令已入队，1 表示队满未入队，-1 表示定时器或组为空 |
 | `stim_poll` | 返回本轮丢弃的到期通知数，立即模式或无回调时为 0。组为空返回 -1 |
@@ -125,7 +125,7 @@ int main(void) {
 
 ### 对象何时可以复用
 
-初始化时，`stim_t` 的链表节点和 `stim_group_t` 的链表头都会指向自身。即使定时器已停止或分组为空，也要保持对象地址不变。配置对象在初始化后即可销毁，队列缓冲区需在分组使用期间保持有效。库不检查定时器归属，同一定时器一次只能用于一个组。
+初始化失败时，定时器或分组保持原样。初始化成功后，`stim_t` 的链表节点和 `stim_group_t` 的链表头都会指向自身。即使定时器已停止或分组为空，也要保持对象地址不变。配置对象在初始化后即可销毁，队列缓冲区需在分组使用期间保持有效。库不检查定时器归属，同一定时器一次只能用于一个组。
 
 延迟通知只保存定时器指针。回调收到的是当前对象，届时它可能已停止或再次到期。可通过指针或 `timer->user_data` 区分多个定时器。
 
