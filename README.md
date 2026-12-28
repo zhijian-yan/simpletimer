@@ -106,7 +106,8 @@ Set `expired_cb` to `NULL` to count expirations without sending notifications. C
 
 * Use a designated initializer for `stim_group_config_t` to initialize unused fields too. In immediate mode, `expired_buffer` and `expired_queue_size` can be `NULL` and 0. A zero `callback_mode` selects deferred delivery. Initialization does not validate the enum. An unknown mode counts expirations and suppresses callbacks.
 * Give each queue its own `stim_message_t` array with a power-of-two length from 2 through 256. One slot stays free, so 16 elements hold 15 messages. A full command queue rejects new commands. A full expiration queue drops new notifications.
-* `stim_poll()` increments the timer's `event_count` before each notification attempt. This includes expirations with no callback or a dropped notification. The count wraps from 65535 to 0 and survives starts and stops. Setting the count leaves deadlines and queues unchanged. The port lock covers each read or write separately. A read followed by a reset can lose intervening increments.
+* `stim_poll()` increments the timer's `event_count` before each notification attempt. This includes expirations with no callback or a dropped notification. The count wraps from 65535 to 0 and survives starts and stops.
+* `stim_get_event_count()` reads the count without clearing it. `stim_set_event_count()` sets it to a specified value. To read and clear the count, use `stim_take_event_count()`. It performs both steps in one critical section so a concurrent increment cannot fall between them when the port lock is configured correctly. Setting or clearing the count leaves the deadline and queued notifications unchanged.
 
 ### Return values
 
@@ -118,7 +119,8 @@ Set `expired_cb` to `NULL` to count expirations without sending notifications. C
 | `stim_poll` | Notifications dropped by this call, 0 in immediate mode or without a callback. -1 for a null group |
 | `stim_dispatch` | Delivers up to `max_event_count` notifications. Zero requests none. Returns -1 for a null group and 0 otherwise |
 | `stim_timebase_inc`, `stim_set_event_count` | 0 on success, -1 for a null group or timer respectively |
-| `stim_get_event_count` | -1 for a null timer, otherwise the current count converted to `int`. Representing 0 through 65535 requires `INT_MAX >= 65535` |
+| `stim_get_event_count` | Current count (0 to 65535) as an `int32_t`, or -1 for a null timer |
+| `stim_take_event_count` | Count before clearing (0 to 65535) as an `int32_t`, or -1 for a null timer |
 
 ### Object lifetime and reuse
 

@@ -223,10 +223,19 @@ int stim_set_event_count(stim_t *timer, uint16_t event_count) {
     return 0;
 }
 
-int stim_get_event_count(const stim_t *timer) {
+int32_t stim_get_event_count(const stim_t *timer) {
     stim_check_param(timer);
     stim_lock_state_t lock_state = stim_lock();
     uint16_t event_count = timer->event_count;
     stim_unlock(lock_state);
-    return (int)event_count;
+    return (int32_t)event_count;
+}
+
+int32_t stim_take_event_count(stim_t *timer) {
+    stim_check_param(timer);
+    stim_lock_state_t lock_state = stim_lock();
+    uint16_t event_count = timer->event_count;
+    timer->event_count = 0;
+    stim_unlock(lock_state);
+    return (int32_t)event_count;
 }

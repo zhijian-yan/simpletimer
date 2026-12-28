@@ -120,7 +120,8 @@ typedef struct {
     /**
      * Incremented modulo 65536 for each expiration processed by stim_poll(),
      * even if the notification is dropped. Start and stop preserve this value.
-     * Access it through stim_get_event_count() and stim_set_event_count().
+     * Use stim_get_event_count() to read it, stim_set_event_count() to set
+     * it or stim_take_event_count() to read and clear it.
      */
     volatile uint16_t event_count;
     /** Internal state (0 for stopped, 1 for running). */
@@ -336,9 +337,8 @@ int stim_dispatch(uint8_t max_event_count, stim_group_t *group);
 /**
  * @brief Set the timer event count.
  *
- * The port lock protects this write only. A separate get followed by a set
- * can lose intervening increments. Setting the count leaves queued callbacks
- * and deadlines unchanged.
+ * Setting the count leaves the deadline and queued notifications unchanged.
+ * Use stim_take_event_count() to read and clear the count in one operation.
  *
  * @param timer Initialized timer.
  * @param event_count New event count. Pass 0 to reset the counter.
@@ -349,16 +349,25 @@ int stim_dispatch(uint8_t max_event_count, stim_group_t *group);
  */
 int stim_set_event_count(stim_t *timer, uint16_t event_count);
 /**
- * @brief Get the timer event count.
- *
- * Read the current count under the port lock without clearing it. To access
- * the count concurrently, the lock must work in all participating contexts.
+ * @brief Read the timer event count without clearing it.
  *
  * @param timer Initialized timer.
- * @return -1 if timer is NULL, otherwise the uint16_t count converted to int.
- *         Representing the entire range requires INT_MAX >= 65535.
+ * @return The current count (0 to 65535), or -1 if timer is NULL.
  */
-int stim_get_event_count(const stim_t *timer);
+int32_t stim_get_event_count(const stim_t *timer);
+/**
+ * @brief Read the timer event count and clear it to zero.
+ *
+ * The read and reset share one critical section. The timer's deadline and
+ * queued notifications remain unchanged.
+ *
+ * @param timer Initialized timer.
+ * @return The count before the reset (0 to 65535), or -1 if timer is NULL.
+ *
+ * @note For concurrent use, the port lock must protect all accesses to the
+ *       count, including increments in stim_poll().
+ */
+int32_t stim_take_event_count(stim_t *timer);
 
 #ifdef __cplusplus
 }

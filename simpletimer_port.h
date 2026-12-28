@@ -37,8 +37,9 @@ typedef int stim_lock_state_t;
  * queue. The single consumer of each queue reads messages without this lock.
  * The lock does not protect the timer list or cover callback execution.
  *
- * stim_timebase_inc(), stim_start_timer(), stim_stop_timer(), both event
- * count accessors and stim_poll() use this hook. Polling takes separate
+ * stim_timebase_inc(), stim_start_timer(), stim_stop_timer(), the event
+ * count accessors and stim_poll() use this hook. stim_take_event_count()
+ * reads and clears the count in one critical section. Polling takes separate
  * critical sections for the time snapshot, each count increment and each
  * deferred enqueue attempt.
  *
