@@ -18,8 +18,8 @@
 * An ordered doubly linked list with an O(1) check for the earliest deadline
 * Timebase wraparound support within the documented period and polling limits
 * Asynchronous start and stop through a command queue
-* One expiration per elapsed period when polling falls behind
-* Immediate callbacks, deferred callbacks or counting only, with a separate count per timer
+* Batch catch-up when counting only, and one notification attempt per expiration when callbacks are enabled
+* Immediate or deferred callbacks and a separate saturating count per timer
 * Application-provided queue buffers, with each poll reporting notifications dropped due to a full queue
 * C99 with no OS dependency or dynamic allocation
 
@@ -91,7 +91,8 @@ Consider a timer with a period of three ticks, a deferred callback and enough qu
 
 * **Repeated commands** depend on timer state when processed. Starting a running timer preserves its deadline. Stopping a stopped timer has no effect. To restart from the current poll, queue a stop followed by a start and check both return values.
 * **Stopping during catch-up** depends on which poll applies the command. A stop queued before the poll at tick 20 skips all three unprocessed expirations. In immediate mode, a stop posted by the first callback waits until the next poll, so the current poll still handles the other two expirations.
-* **Polling cost** grows with the number of elapsed periods. Each new deadline is the previous deadline plus one period. A late poll catches up one period at a time. Keep callbacks short and poll often enough to keep the total notifications dropped per call within `INT_MAX`. Checking the head of the ordered doubly linked list takes O(1). Inserting or rescheduling a timer takes up to O(n).
+* **Catch-up** follows the original schedule. With `expired_cb == NULL`, `stim_poll()` updates each due timer once. In the example above, a single update at tick 20 would account for all three expirations and advance the deadline to tick 22. With a callback, `stim_poll()` processes each expiration separately. Keep callbacks short and poll often enough to keep the total notifications dropped per call within `INT_MAX`.
+* **List operations** take O(1) to check the earliest deadline and up to O(n) to insert or reschedule a timer.
 
 Set `period_ticks` between 1 and `STIM_MAX_PERIOD_TICKS` inclusive. Keep successive polls at most that many ticks apart while timers run so deadlines compare correctly across timebase wrap. With the default `uint32_t` type for `stim_tick_t`, the limit is 2,147,483,647. If you change the tick width, keep `stim_tick_diff_t` as the signed type of the same width and verify that converting a wrapped difference gives the expected signed value on the target.
 
@@ -106,7 +107,7 @@ Set `expired_cb` to `NULL` to count expirations without sending notifications. C
 
 * Use a designated initializer for `stim_group_config_t` to initialize unused fields too. In immediate mode, `expired_buffer` and `expired_queue_size` can be `NULL` and 0. A zero `callback_mode` selects deferred delivery. Initialization does not validate the enum. An unknown mode counts expirations and suppresses callbacks.
 * Give each queue its own `stim_message_t` array with a power-of-two length from 2 through 256. One slot stays free, so 16 elements hold 15 messages. A full command queue rejects new commands. A full expiration queue drops new notifications.
-* `stim_poll()` increments the timer's `event_count` before each notification attempt. This includes expirations with no callback or a dropped notification. The count wraps from 65535 to 0 and survives starts and stops.
+* `stim_poll()` counts expirations even when there is no callback or a notification is dropped. It checks how much room remains before adding to `event_count`, so the count saturates at `STIM_MAX_EVENT_COUNT` (65535) without wrapping. Starts and stops preserve the count. At the limit, deadlines still advance and notification attempts continue. Excess expirations are not saved for the next read.
 * `stim_get_event_count()` reads the count without clearing it. `stim_set_event_count()` sets it to a specified value. To read and clear the count, use `stim_take_event_count()`. It performs both steps in one critical section so a concurrent increment cannot fall between them when the port lock is configured correctly. Setting or clearing the count leaves the deadline and queued notifications unchanged.
 
 ### Return values

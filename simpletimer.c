@@ -184,9 +184,20 @@ int stim_poll(stim_group_t *group) {
         stim_t *timer = stim_container_of(group->head.next, stim_t, node);
         if ((stim_tick_diff_t)(timer->expire_ticks - now) <= 0) {
             stim_list_del(timer);
-            timer->expire_ticks += timer->period_ticks;
+            stim_tick_t count = 1;
+            // batch expirations only when no callback is configured
+            if (!group->expired_cb) {
+                stim_tick_t elapsed = now - timer->expire_ticks;
+                if (elapsed >= timer->period_ticks)
+                    count += elapsed / timer->period_ticks;
+            }
+            timer->expire_ticks += timer->period_ticks * count;
             stim_lock_state_t lock_state = stim_lock();
-            timer->event_count += 1;
+            uint16_t current_count = timer->event_count;
+            if (count >= STIM_MAX_EVENT_COUNT - current_count)
+                timer->event_count = STIM_MAX_EVENT_COUNT;
+            else
+                timer->event_count = (uint16_t)(current_count + count);
             stim_unlock(lock_state);
             stim_list_add(timer, &group->head, now);
             if (group->expired_cb) {

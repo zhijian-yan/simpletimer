@@ -72,11 +72,19 @@ typedef int32_t stim_tick_diff_t;
  * @note A queue created with this size holds at most one message.
  */
 #define STIM_MIN_QUEUE_SIZE   (2)
+/**
+ * @brief Maximum event count per timer (65535).
+ *
+ * Only the stored count saturates. Deadlines and notifications continue
+ * as scheduled.
+ */
+#define STIM_MAX_EVENT_COUNT  ((uint16_t)-1)
 
 /**
  * @brief Callback execution mode.
  *
- * If expired_cb is NULL, both modes count expirations without notification.
+ * If expired_cb is NULL, both modes count all expirations due for each
+ * timer in one update without sending notifications.
  */
 typedef enum {
     /** Queue timer pointers for callbacks in stim_dispatch(). */
@@ -118,8 +126,8 @@ typedef struct {
     /** Timer period in ticks, set by stim_init_timer(). */
     stim_tick_t period_ticks;
     /**
-     * Incremented modulo 65536 for each expiration processed by stim_poll(),
-     * even if the notification is dropped. Start and stop preserve this value.
+     * Counts expirations processed by stim_poll() up to STIM_MAX_EVENT_COUNT,
+     * including those with dropped notifications. Start and stop preserve it.
      * Use stim_get_event_count() to read it, stim_set_event_count() to set
      * it or stim_take_event_count() to read and clear it.
      */
@@ -301,14 +309,16 @@ int stim_stop_timer(stim_t *timer, stim_group_t *group);
  * @brief Process pending commands and check timer expiration.
  *
  * Read the timebase once, apply commands in FIFO order, then process deadlines
- * due at that snapshot. Advance each deadline by one period and increment the
- * count before notifying the application. A late poll can process several
- * expirations of the same timer. Commands from an immediate callback wait
- * until a later poll and cannot interrupt this catch-up loop.
+ * due at that snapshot. Advance deadlines by the full number of elapsed
+ * periods even when the event count reaches STIM_MAX_EVENT_COUNT.
  *
- * With a non-NULL expired_cb, invoke it immediately or enqueue the timer
- * pointer for stim_dispatch(). If the queue is full, drop the new notification
- * and keep the updated count. With a NULL callback, only count expirations.
+ * With a NULL expired_cb, update each due timer once. Count all expirations
+ * through the snapshot and advance to the first deadline after it.
+ *
+ * With a non-NULL expired_cb, process one expiration at a time. Advance the
+ * deadline and update the count before invoking the callback or queuing the
+ * timer pointer for stim_dispatch(). A full queue drops the new notification.
+ * Commands from immediate callbacks wait until a later poll.
  *
  * @param group Initialized timer group.
  * @return -1 if group is NULL. Otherwise the number of notifications dropped
@@ -345,14 +355,15 @@ int stim_dispatch(uint8_t max_event_count, stim_group_t *group);
  *
  * @return 0 on success, -1 if timer is NULL.
  *
- * @note Incrementing 65535 wraps the uint16_t counter to 0.
+ * @note Once the count reaches STIM_MAX_EVENT_COUNT, use this function to
+ *       set a lower value or stim_take_event_count() to clear it.
  */
 int stim_set_event_count(stim_t *timer, uint16_t event_count);
 /**
  * @brief Read the timer event count without clearing it.
  *
  * @param timer Initialized timer.
- * @return The current count (0 to 65535), or -1 if timer is NULL.
+ * @return The count (0 to STIM_MAX_EVENT_COUNT), or -1 if timer is NULL.
  */
 int32_t stim_get_event_count(const stim_t *timer);
 /**
@@ -362,10 +373,11 @@ int32_t stim_get_event_count(const stim_t *timer);
  * queued notifications remain unchanged.
  *
  * @param timer Initialized timer.
- * @return The count before the reset (0 to 65535), or -1 if timer is NULL.
+ * @return The count before the reset (0 to STIM_MAX_EVENT_COUNT), or -1 if
+ *         timer is NULL.
  *
  * @note For concurrent use, the port lock must protect all accesses to the
- *       count, including increments in stim_poll().
+ *       count, including updates in stim_poll().
  */
 int32_t stim_take_event_count(stim_t *timer);
 

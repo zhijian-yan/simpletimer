@@ -40,8 +40,9 @@ typedef int stim_lock_state_t;
  * stim_timebase_inc(), stim_start_timer(), stim_stop_timer(), the event
  * count accessors and stim_poll() use this hook. stim_take_event_count()
  * reads and clears the count in one critical section. Polling takes separate
- * critical sections for the time snapshot, each count increment and each
- * deferred enqueue attempt.
+ * critical sections for the time snapshot, each count update and each
+ * deferred enqueue attempt. With a NULL callback, stim_poll() updates the
+ * count once per due timer. Otherwise it updates the count per expiration.
  *
  * @return Opaque pre-entry state, passed back to stim_unlock(), which must
  *         restore it exactly.
